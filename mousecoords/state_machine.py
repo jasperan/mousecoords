@@ -15,7 +15,7 @@ from enum import Enum
 from dataclasses import dataclass, field
 from typing import Optional, Callable
 
-from .config import Profile, ButtonConfig, StateConfig
+from .config import Profile, StateConfig
 
 
 class GamePhase(str, Enum):

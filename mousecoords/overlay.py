@@ -7,7 +7,6 @@ as a transparent window on top of all other windows.
 from __future__ import annotations
 
 import threading
-import time
 from typing import Optional
 
 import pyautogui

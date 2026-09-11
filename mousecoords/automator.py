@@ -27,11 +27,11 @@ import time
 from importlib import import_module
 from pathlib import Path
 from queue import Queue
-from threading import Thread, Event as ThreadEvent
+from threading import Event as ThreadEvent
 
 from .config import (
-    load_profile, save_profile, get_default_profile,
-    list_profiles, get_profiles_dir, is_default_profile_name,
+    save_profile, get_default_profile,
+    list_profiles, get_profiles_dir,
     profile_to_data, resolve_profile_target, validate_profile,
 )
 from .demo import create_demo_project, launch_demo_app, run_demo_smoke
