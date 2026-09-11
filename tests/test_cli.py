@@ -144,6 +144,24 @@ class TestProfileCommand:
         captured = capsys.readouterr()
         assert "is valid" in captured.out
 
+    def test_profile_validate_sanitises_escape_sequences(self, capsys, tmp_path):
+        """A profile name carrying ANSI escapes must not reach the terminal (LOW-2)."""
+        evil = tmp_path / "evil.yaml"
+        evil.write_text(
+            'name: "pwn\\u001b[31mred\\u001b[0m"\n'
+            "resolution: [1280, 720]\n"
+            "poll_interval: 0.5\n"
+        )
+        with patch("sys.argv", ["mousecoords", "profile", "validate", str(evil)]):
+            try:
+                main()
+            except SystemExit:
+                # The invalid-profile branch exits non-zero; both branches print the name.
+                pass
+        captured = capsys.readouterr()
+        assert "\x1b" not in captured.out
+        assert "pwn" in captured.out
+
     def test_profile_validate_json(self, capsys):
         with patch("sys.argv", ["mousecoords", "profile", "validate", "--json"]):
             main()
