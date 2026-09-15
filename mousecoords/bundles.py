@@ -86,10 +86,22 @@ def create_bundle(
     return bundle_path
 
 
+# A manifest is normally a few KB. Refuse to decompress an implausibly large one:
+# `ZipFile.read` returns the whole member in memory, so a crafted (or corrupt) bundle
+# whose manifest inflates to hundreds of MB would otherwise exhaust memory here.
+_MAX_MANIFEST_BYTES = 8 * 1024 * 1024
+
+
 def inspect_bundle(path: str | Path) -> dict:
     """Return the manifest and file listing for a bundle."""
     bundle_path = Path(path)
     with ZipFile(bundle_path) as zf:
+        manifest_info = zf.getinfo("manifest.json")
+        if manifest_info.file_size > _MAX_MANIFEST_BYTES:
+            raise ValueError(
+                f"Bundle manifest is {manifest_info.file_size} bytes, above the "
+                f"{_MAX_MANIFEST_BYTES}-byte limit; refusing to read it."
+            )
         manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
         return {
             "path": str(bundle_path),

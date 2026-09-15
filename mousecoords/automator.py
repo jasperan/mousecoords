@@ -20,17 +20,18 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import signal
 import sys
 import time
 from importlib import import_module
 from pathlib import Path
 from queue import Queue
-from threading import Thread, Event as ThreadEvent
+from threading import Event as ThreadEvent
 
 from .config import (
-    load_profile, save_profile, get_default_profile,
-    list_profiles, get_profiles_dir, is_default_profile_name,
+    save_profile, get_default_profile,
+    list_profiles, get_profiles_dir,
     profile_to_data, resolve_profile_target, validate_profile,
 )
 from .demo import create_demo_project, launch_demo_app, run_demo_smoke
@@ -309,6 +310,19 @@ def cmd_bundle(args):
             print(f"  - {name}")
 
 
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\x80-\x9f]")
+
+
+def _printable(text: object) -> str:
+    """Strip terminal control characters from profile-derived text before printing.
+
+    Profile files are user-supplied, so a crafted ``name`` could otherwise emit ANSI
+    sequences and rewrite or spoof what the user sees. Tab and newline are preserved so
+    validation messages keep their formatting.
+    """
+    return _CONTROL_CHARS.sub("", str(text))
+
+
 def cmd_profile_validate(args):
     """Validate a profile and report actionable issues."""
     target = _profile_target(args)
@@ -323,11 +337,11 @@ def cmd_profile_validate(args):
         return
 
     if validation.ok:
-        print(f"Profile '{profile.name}' is valid.")
+        print(f"Profile '{_printable(profile.name)}' is valid.")
         return
-    print(f"Profile '{profile.name}' has {len(validation.issues)} issue(s):")
+    print(f"Profile '{_printable(profile.name)}' has {len(validation.issues)} issue(s):")
     for issue in validation.issues:
-        print(f"  - [{issue.level}] {issue.code}: {issue.message}")
+        print(f"  - [{issue.level}] {issue.code}: {_printable(issue.message)}")
     raise SystemExit(1)
 
 
