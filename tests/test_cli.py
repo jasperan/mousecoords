@@ -228,6 +228,44 @@ class TestProfileCommand:
         assert result["ok"] is True
         assert result["detected_count"] == 1
 
+    def test_profile_inspect_strips_terminal_escapes(self, capsys):
+        evil = "x\x1b]52;c;cHduZWQ=\x07y"
+        payload = {
+            "profile_name": evil,
+            "source": evil,
+            "button_count": 2,
+            "detected_count": 0,
+            "ok": False,
+            "buttons": [
+                {
+                    "name": evil,
+                    "detector": "template",
+                    "detected": False,
+                    "template": evil,
+                    "resolved_template": evil,
+                    "error": evil,
+                },
+                {
+                    "name": evil,
+                    "detector": "color",
+                    "detected": False,
+                    "click_point": {"x": 1, "y": 2},
+                    "expected_color": [0, 0, 0],
+                    "actual_color": [1, 1, 1],
+                },
+            ],
+            "ocr": {evil: {"text": evil, "number": None, "region": [0, 0, 1, 1]}},
+        }
+        with patch("mousecoords.automator._load_pyautogui"):
+            with patch("mousecoords.automator._resolve_profile") as mock_resolve:
+                mock_resolve.return_value = (object(), "demo.yaml")
+                with patch("mousecoords.inspector.inspect_profile", return_value=payload):
+                    with patch("sys.argv", ["mousecoords", "profile", "inspect", "demo", "--ocr"]):
+                        main()
+        out = capsys.readouterr().out
+        assert "\x1b" not in out and "\x07" not in out
+        assert "]52;c;cHduZWQ=" in out
+
     def test_profile_inspect_missing_profile_exits_cleanly(self, capsys):
         with patch("sys.argv", ["mousecoords", "profile", "inspect", "missing-profile.yaml", "--json"]):
             with pytest.raises(SystemExit) as exc_info:
@@ -281,6 +319,20 @@ class TestBundleCommand:
         captured = capsys.readouterr()
         payload = json.loads(captured.out)
         assert payload["manifest"]["profile"] == "demo"
+
+    def test_bundle_inspect_strips_terminal_escapes(self, capsys, tmp_path):
+        from zipfile import ZipFile
+
+        evil = tmp_path / "evil.zip"
+        with ZipFile(evil, "w") as zf:
+            zf.writestr("manifest.json", json.dumps({"note": "a\x1b]52;c;cHduZWQ=\x07b"}))
+            zf.writestr("\x1b[31mred.txt", "x")
+        with patch("sys.argv", ["mousecoords", "bundle", "inspect", str(evil)]):
+            main()
+        out = capsys.readouterr().out
+        assert "\x1b" not in out and "\x07" not in out
+        assert "note: a]52;c;cHduZWQ=b" in out
+        assert "red.txt" in out
 
     def test_bundle_inspect_missing_exits_cleanly(self, capsys):
         with patch("sys.argv", ["mousecoords", "bundle", "inspect", "missing.zip"]):

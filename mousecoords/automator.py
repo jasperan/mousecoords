@@ -303,11 +303,11 @@ def cmd_bundle(args):
     print(f"Bundle: {args.bundle}")
     print("Manifest:")
     for key, value in info["manifest"].items():
-        print(f"{key}: {value}")
+        print(f"{_printable(key)}: {_printable(value)}")
     if info["files"]:
         print("Files:")
         for name in info["files"]:
-            print(f"  - {name}")
+            print(f"  - {_printable(name)}")
 
 
 _CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f\x80-\x9f]")
@@ -488,14 +488,14 @@ def cmd_profile(args):
         if args.json:
             _print_json(payload)
         else:
-            print(f"Profile inspection: {payload['profile_name']}")
-            print(f"  Source: {payload['source']}")
+            print(f"Profile inspection: {_printable(payload['profile_name'])}")
+            print(f"  Source: {_printable(payload['source'])}")
             print(f"  Buttons detected: {payload['detected_count']}/{payload['button_count']}")
             for button in payload["buttons"]:
                 marker = "+" if button["detected"] else "-"
                 if button["detector"] == "color":
                     print(
-                        f"  [{marker}] {button['name']}: color @ "
+                        f"  [{marker}] {_printable(button['name'])}: color @ "
                         f"({button['click_point']['x']}, {button['click_point']['y']}) "
                         f"expected RGB{tuple(button['expected_color'])} "
                         f"actual RGB{tuple(button['actual_color'])}"
@@ -509,14 +509,17 @@ def cmd_profile(args):
                             f" -> ({location['x']}, {location['y']}, "
                             f"{location['width']}x{location['height']})"
                         )
-                    print(f"  [{marker}] {button['name']}: template {resolved}{where}")
+                    print(
+                        f"  [{marker}] {_printable(button['name'])}: "
+                        f"template {_printable(resolved)}{where}"
+                    )
                     if button.get("error"):
-                        print(f"      error: {button['error']}")
+                        print(f"      error: {_printable(button['error'])}")
             if args.ocr and payload["ocr"]:
                 print("  OCR:")
                 for name, info in payload["ocr"].items():
                     print(
-                        f"    - {name}: text={info['text']!r} "
+                        f"    - {_printable(name)}: text={_printable(info['text'])!r} "
                         f"number={info['number']!r} region={tuple(info['region'])}"
                     )
 
