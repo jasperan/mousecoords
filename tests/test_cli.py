@@ -132,7 +132,7 @@ class TestProfileCommand:
         assert "not found" in captured.out.lower()
 
     def test_profile_create(self, capsys, tmp_path):
-        with patch("mousecoords.config.get_profiles_dir", return_value=tmp_path):
+        with patch("mousecoords.automator.get_profiles_dir", return_value=tmp_path):
             with patch("sys.argv", ["mousecoords", "profile", "create"]):
                 main()
         captured = capsys.readouterr()
