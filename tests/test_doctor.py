@@ -1,6 +1,10 @@
 """Tests for the system diagnostics module."""
 
 import builtins
+import os
+import subprocess
+import sys
+
 import pytest
 from unittest.mock import patch
 
@@ -113,3 +117,32 @@ class TestPrintDiagnostics:
         assert "bar" in captured.out
         assert "FAIL" in captured.out
         assert "1/2" in captured.out
+
+
+def test_collect_diagnostics_reports_expected_checks():
+    diagnostics = collect_diagnostics()
+    expected = {"display", "screenshot", "tesseract", "tkinter", "rich"}
+
+    assert expected <= {result.name for result in diagnostics}
+    for result in diagnostics:
+        assert isinstance(result.passed, bool)
+        assert isinstance(result.detail, str)
+        assert result.detail
+
+
+def test_doctor_command_runs_without_display():
+    env = dict(os.environ)
+    env.pop("DISPLAY", None)
+    env.pop("WAYLAND_DISPLAY", None)
+
+    result = subprocess.run(
+        [sys.executable, "-m", "mousecoords.cli", "doctor"],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+
+    assert result.returncode == 0
+    assert "mousecoords doctor" in result.stdout
+    assert "display" in result.stdout.lower()
+    assert "screenshot" in result.stdout.lower()

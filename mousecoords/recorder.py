@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Optional, Callable
 
 import pyautogui
+from .backends.input import InputBackend
 from .screen import capture_screen
 
 try:
@@ -66,10 +67,15 @@ class Event:
 class MacroRecorder:
     """Records and replays mouse/keyboard macros."""
 
-    def __init__(self, record_moves: bool = False):
+    def __init__(
+        self,
+        record_moves: bool = False,
+        input_backend: Optional[InputBackend] = None,
+    ):
         self.events: list[Event] = []
         self.recording = False
         self.record_moves = record_moves
+        self.input_backend = input_backend
         self._start_time = 0.0
         self._listeners: list = []
 
@@ -77,23 +83,33 @@ class MacroRecorder:
     # Recording
     # ------------------------------------------------------------------
 
-    def start_recording(self):
-        """Start recording mouse and keyboard events. Press ESC to stop."""
-        if not HAS_PYNPUT:
+    @staticmethod
+    def _load_pynput():
+        try:
+            from pynput import keyboard as kb, mouse
+        except Exception as exc:  # pragma: no cover - environment-specific
             raise RuntimeError(
                 "pynput is required for recording. Install: pip install pynput"
-            )
+            ) from exc
+        return mouse, kb
+
+    def start_recording(self):
+        """Start recording mouse and keyboard events. Press ESC to stop."""
+        if HAS_PYNPUT:
+            mouse_module, keyboard_module = mouse, kb
+        else:
+            mouse_module, keyboard_module = self._load_pynput()
 
         self.events = []
         self.recording = True
         self._start_time = time.time()
 
-        mouse_listener = mouse.Listener(
+        mouse_listener = mouse_module.Listener(
             on_click=self._on_click,
             on_scroll=self._on_scroll,
             on_move=self._on_move if self.record_moves else None,
         )
-        key_listener = kb.Listener(
+        key_listener = keyboard_module.Listener(
             on_press=self._on_key_press,
             on_release=self._on_key_release,
         )
@@ -226,6 +242,46 @@ class MacroRecorder:
 
     def _execute_event(self, event: Event):
         """Execute a single event during playback."""
+        if event.type == EventType.WAIT:
+            # Explicit wait (timestamp delta handles most timing, but
+            # WAIT events added via add_wait() insert an explicit pause)
+            return  # timing is handled by the play() loop via timestamps
+
+        if event.type == EventType.CONDITION:
+            # Wait until pixel color matches, with a 10-second timeout
+            self._wait_for_condition(event)
+            return
+
+        if self.input_backend is not None:
+            if event.type == EventType.MOUSE_MOVE and event.x is not None and event.y is not None:
+                self.input_backend.move_to(event.x, event.y)
+
+            elif (
+                event.type == EventType.MOUSE_CLICK
+                and event.pressed
+                and event.x is not None
+                and event.y is not None
+            ):
+                self.input_backend.click(
+                    event.x, event.y, button=event.button or "left"
+                )
+
+            elif event.type == EventType.MOUSE_SCROLL:
+                self.input_backend.scroll(event.dy or 0, event.x, event.y)
+
+            elif event.type == EventType.KEY_PRESS and event.key:
+                try:
+                    self.input_backend.press(event.key)
+                except Exception:
+                    pass
+
+            elif event.type == EventType.KEY_RELEASE and event.key:
+                try:
+                    self.input_backend.key_up(event.key)
+                except Exception:
+                    pass
+            return
+
         if event.type == EventType.MOUSE_MOVE:
             pyautogui.moveTo(event.x, event.y, _pause=False)
 
@@ -242,14 +298,11 @@ class MacroRecorder:
             except Exception:
                 pass
 
-        elif event.type == EventType.WAIT:
-            # Explicit wait (timestamp delta handles most timing, but
-            # WAIT events added via add_wait() insert an explicit pause)
-            pass  # timing is handled by the play() loop via timestamps
-
-        elif event.type == EventType.CONDITION:
-            # Wait until pixel color matches, with a 10-second timeout
-            self._wait_for_condition(event)
+        elif event.type == EventType.KEY_RELEASE:
+            try:
+                pyautogui.keyUp(event.key, _pause=False)
+            except Exception:
+                pass
 
     def _wait_for_condition(self, event: Event, timeout: float = 10.0):
         """Block until pixel at (x, y) matches expected color, or timeout."""

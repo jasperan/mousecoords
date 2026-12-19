@@ -1,74 +1,105 @@
+schema_version: 2
+kind: game
 name: antimatter_dimensions
 game: Antimatter Dimensions
-resolution:
-- 3840
-- 2160
-poll_interval: 0.5
-color_tolerance: 3
-buttons:
+app:
+  window:
+    title: ''
+    title_match: exact
+  base_resolution:
+  - 3840
+  - 2160
+runtime:
+  poll_interval: 0.5
+  color_tolerance: 3
+  scale_mode: screen
+  dry_run_safe: false
+targets:
 - name: Antimatter Galaxies
-  x: 2076
-  y: 908
-  color:
-  - 103
-  - 196
-  - 90
-  action: click
-  cooldown: 1.0
+  selectors:
+  - type: color
+    point:
+    - 2076
+    - 908
+    rgb:
+    - 103
+    - 196
+    - 90
+  action:
+    type: click
+    cooldown: 1.0
   priority: true
 - name: Dimension Boost
-  x: 860
-  y: 909
-  color:
-  - 103
-  - 196
-  - 90
-  action: click
-  cooldown: 1.0
+  selectors:
+  - type: color
+    point:
+    - 860
+    - 909
+    rgb:
+    - 103
+    - 196
+    - 90
+  action:
+    type: click
+    cooldown: 1.0
 - name: Big Crunch
-  x: 1512
-  y: 111
-  color:
-  - 51
-  - 127
-  - 182
-  action: click
-  cooldown: 1.0
+  selectors:
+  - type: color
+    point:
+    - 1512
+    - 111
+    rgb:
+    - 51
+    - 127
+    - 182
+  action:
+    type: click
+    cooldown: 1.0
 - name: Max Ticks
-  x: 1546
-  y: 328
-  color:
-  - 103
-  - 196
-  - 90
-  action: click
-  cooldown: 1.5
+  selectors:
+  - type: color
+    point:
+    - 1546
+    - 328
+    rgb:
+    - 103
+    - 196
+    - 90
+  action:
+    type: click
+    cooldown: 1.5
+regions:
+- name: antimatter_count
+  rect:
+  - 700
+  - 50
+  - 400
+  - 40
+  ocr:
+    mode: text
+- name: dimension_multiplier
+  rect:
+  - 500
+  - 200
+  - 200
+  - 30
+  ocr:
+    mode: text
 states:
 - name: farming
-  monitor_buttons:
+  watch:
   - Antimatter Galaxies
   - Dimension Boost
   - Big Crunch
   - Max Ticks
   transitions:
     Big Crunch: crunching
-  max_actions:
+  limits:
     Antimatter Galaxies: 1
     Dimension Boost: 22
 - name: crunching
-  monitor_buttons:
+  watch:
   - Big Crunch
   transitions:
     Big Crunch: farming
-  max_actions: {}
-ocr_regions:
-  antimatter_count:
-  - 700
-  - 50
-  - 400
-  - 40
-  dimension_multiplier:
-  - 500
-  - 200
-  - 200
-  - 30
+  limits: {}

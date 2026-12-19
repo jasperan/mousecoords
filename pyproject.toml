@@ -32,12 +32,13 @@ all = [
 dev = ["pytest>=7.0", "pytest-cov>=4.0"]
 
 [project.scripts]
-mousecoords = "mousecoords.automator:main"
+mousecoords = "mousecoords.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["mousecoords*"]
 
 [tool.pytest.ini_options]
+pythonpath = ["."]
 testpaths = ["tests"]
 
 [tool.uv]

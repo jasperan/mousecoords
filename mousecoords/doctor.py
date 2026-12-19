@@ -177,7 +177,7 @@ def collect_diagnostics(checks=None) -> list[CheckResult]:
 
 def print_diagnostics(results: list[CheckResult]):
     """Print diagnostic results to stdout."""
-    print("mousecoords -- System Diagnostics")
+    print("mousecoords doctor -- System Diagnostics")
     print("=" * 55)
 
     for r in results:

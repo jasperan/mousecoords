@@ -6,6 +6,9 @@ import re
 from typing import Optional
 from pathlib import Path
 
+from PIL import Image
+
+from .backends.screen import ScreenBackend
 from .screen import capture_screen, color_matches, get_pixel_color
 
 try:
@@ -22,6 +25,16 @@ except ImportError:
     HAS_TESSERACT = False
 
 
+class _SystemScreenBackend:
+    """Screen backend backed by the package's Pillow/pyautogui capture helpers."""
+
+    def screenshot(self, region: Optional[tuple] = None) -> Image.Image:
+        return capture_screen(region=region)
+
+    def get_pixel_color(self, x: int, y: int) -> tuple:
+        return get_pixel_color(x, y)
+
+
 class VisionEngine:
     """Cross-platform vision engine for GUI automation.
 
@@ -29,9 +42,63 @@ class VisionEngine:
     Windows-only win32gui/gdi32 pixel reads.
     """
 
-    def __init__(self, color_tolerance: int = 3):
+    def __init__(
+        self,
+        color_tolerance: int = 3,
+        screen_backend: Optional[ScreenBackend] = None,
+    ):
         self.color_tolerance = color_tolerance
+        self.screen_backend = screen_backend or _SystemScreenBackend()
         self._template_cache: dict[str, object] = {}
+
+    def _capture_pil(self, region: Optional[tuple] = None) -> Image.Image:
+        image = self.screen_backend.screenshot(region=region)
+        if isinstance(image, Image.Image):
+            return image.convert("RGB")
+        return Image.fromarray(image).convert("RGB")
+
+    @staticmethod
+    def _to_pil_image(image) -> Image.Image:
+        if isinstance(image, Image.Image):
+            return image.convert("RGB")
+        if HAS_CV2:
+            return Image.fromarray(cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
+        return Image.fromarray(image).convert("RGB")
+
+    @staticmethod
+    def _to_cv_image(image):
+        if not HAS_CV2:
+            return image
+        if isinstance(image, Image.Image):
+            return cv2.cvtColor(np.array(image.convert("RGB")), cv2.COLOR_RGB2BGR)
+        return image
+
+    @staticmethod
+    def _find_exact_matches(screen: Image.Image, template: Image.Image) -> list:
+        screen = screen.convert("RGB")
+        template = template.convert("RGB")
+        screen_width, screen_height = screen.size
+        template_width, template_height = template.size
+
+        if template_width > screen_width or template_height > screen_height:
+            return []
+
+        template_bytes = template.tobytes()
+        screen_pixels = screen.load()
+        template_first_pixel = template.getpixel((0, 0))
+        matches = []
+
+        for y in range(screen_height - template_height + 1):
+            for x in range(screen_width - template_width + 1):
+                if screen_pixels[x, y] != template_first_pixel:
+                    continue
+                candidate = screen.crop(
+                    (x, y, x + template_width, y + template_height)
+                )
+                if candidate.tobytes() == template_bytes:
+                    matches.append((x, y, template_width, template_height))
+
+        return matches
 
     # ------------------------------------------------------------------
     # Screenshot
@@ -39,7 +106,7 @@ class VisionEngine:
 
     def screenshot(self, region: Optional[tuple] = None):
         """Capture screen (or region) as numpy BGR array (or PIL if no cv2)."""
-        img = capture_screen(region=region)
+        img = self._capture_pil(region)
         if HAS_CV2:
             return cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
         return img
@@ -50,7 +117,7 @@ class VisionEngine:
 
     def get_pixel_color(self, x: int, y: int) -> tuple:
         """Get RGB color at screen coordinates. Works on any OS."""
-        return get_pixel_color(x, y)
+        return self.screen_backend.get_pixel_color(x, y)
 
     def color_matches(self, color1: tuple, color2: tuple,
                       tolerance: Optional[int] = None) -> bool:
@@ -71,12 +138,9 @@ class VisionEngine:
         Path(directory).mkdir(parents=True, exist_ok=True)
         path = Path(directory) / f"{name}.png"
         if HAS_CV2:
-            cv2.imwrite(str(path), image)
+            cv2.imwrite(str(path), self._to_cv_image(image))
         else:
-            from PIL import Image
-            if not isinstance(image, Image.Image):
-                image = Image.fromarray(image)
-            image.save(str(path))
+            self._to_pil_image(image).save(str(path))
 
     def load_template(self, path: str):
         """Load template image from disk with caching."""
@@ -84,9 +148,10 @@ class VisionEngine:
             return self._template_cache[path]
         if HAS_CV2:
             tmpl = cv2.imread(path)
+            if tmpl is None:
+                raise FileNotFoundError(path)
         else:
-            from PIL import Image
-            tmpl = Image.open(path)
+            tmpl = Image.open(path).convert("RGB")
         self._template_cache[path] = tmpl
         return tmpl
 
@@ -96,49 +161,69 @@ class VisionEngine:
 
         Returns (x, y, w, h) of best match, or None.
         """
-        if not HAS_CV2:
-            # Fallback: pyautogui.locate (slower, needs opencv-python for confidence)
-            from PIL import Image
-            import pyautogui
+        if HAS_CV2:
+            screen = self.screenshot(region)
+            template_image = self._to_cv_image(template)
+            result = cv2.matchTemplate(
+                screen, template_image, cv2.TM_CCOEFF_NORMED
+            )
+            _, max_val, _, max_loc = cv2.minMaxLoc(result)
 
-            if not isinstance(template, Image.Image):
-                template = Image.fromarray(template)
-            loc = pyautogui.locate(template, capture_screen(region=region))
-            return tuple(loc) if loc else None
+            if max_val >= confidence:
+                template_height, template_width = template_image.shape[:2]
+                x, y = max_loc
+                if region:
+                    x += region[0]
+                    y += region[1]
+                return (x, y, template_width, template_height)
+            return None
 
-        screen = self.screenshot(region)
-        result = cv2.matchTemplate(screen, template, cv2.TM_CCOEFF_NORMED)
-        _, max_val, _, max_loc = cv2.minMaxLoc(result)
+        screen = self._capture_pil(region)
+        template_image = self._to_pil_image(template)
+        matches = self._find_exact_matches(screen, template_image)
+        if not matches:
+            return None
 
-        if max_val >= confidence:
-            h, w = template.shape[:2]
-            x, y = max_loc
-            if region:
-                x += region[0]
-                y += region[1]
-            return (x, y, w, h)
-        return None
+        x, y, width, height = matches[0]
+        if region:
+            x += region[0]
+            y += region[1]
+        return (x, y, width, height)
 
     def find_all_on_screen(self, template, confidence: float = 0.8,
                            region: Optional[tuple] = None) -> list:
         """Find all occurrences of template on screen."""
-        if not HAS_CV2:
-            return []
+        if HAS_CV2:
+            screen = self.screenshot(region)
+            template_image = self._to_cv_image(template)
+            result = cv2.matchTemplate(
+                screen, template_image, cv2.TM_CCOEFF_NORMED
+            )
+            locations = np.where(result >= confidence)
 
-        screen = self.screenshot(region)
-        result = cv2.matchTemplate(screen, template, cv2.TM_CCOEFF_NORMED)
-        locations = np.where(result >= confidence)
+            template_height, template_width = template_image.shape[:2]
+            matches = []
+            for pt in zip(*locations[::-1]):
+                x, y = int(pt[0]), int(pt[1])
+                if region:
+                    x += region[0]
+                    y += region[1]
+                matches.append((x, y, template_width, template_height))
 
-        h, w = template.shape[:2]
-        matches = []
-        for pt in zip(*locations[::-1]):
-            x, y = int(pt[0]), int(pt[1])
-            if region:
-                x += region[0]
-                y += region[1]
-            matches.append((x, y, w, h))
+            return self._non_max_suppression(
+                matches, template_width, template_height
+            )
 
-        return self._non_max_suppression(matches, w, h)
+        screen = self._capture_pil(region)
+        template_image = self._to_pil_image(template)
+        matches = self._find_exact_matches(screen, template_image)
+        if not region:
+            return matches
+
+        return [
+            (x + region[0], y + region[1], width, height)
+            for x, y, width, height in matches
+        ]
 
     @staticmethod
     def _non_max_suppression(boxes: list, w: int, h: int,
