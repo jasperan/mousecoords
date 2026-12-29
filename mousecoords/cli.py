@@ -10,6 +10,7 @@ import sys
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 from threading import Event
 
@@ -543,8 +544,10 @@ def cmd_record(args) -> int:
         import pynput  # noqa: F401
     except ImportError as exc:
         raise ExpectedError("Recording needs pynput.", "Install mousecoords[record].") from exc
-    print("Recording mouse and keyboard, passwords included. ESC stops.", file=sys.stderr)
-    macro = Recorder(record_moves=args.moves).record()
+    announce = partial(
+        print, "Recording mouse and keyboard, passwords included. ESC stops.", file=sys.stderr, flush=True
+    )
+    macro = Recorder(record_moves=args.moves).record(announce)
     if not macro.events:
         print("Nothing was recorded.", file=sys.stderr)
         return 1

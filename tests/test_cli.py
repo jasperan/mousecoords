@@ -2,6 +2,7 @@
 
 import json
 from importlib.resources import files
+from pathlib import Path
 
 import pytest
 from conftest import DemoDesktop
@@ -113,7 +114,7 @@ def test_copied_profile_brings_its_images(workspace, run_json):
     assert (workspace / "copy/assets/templates/boost.png").is_file()
     payload = run_json("profile", "inspect", "copy", "--reference")
     assert payload["detected_count"] == 2
-    assert payload["buttons"][1]["resolved_template"] == "copy/assets/templates/boost.png"
+    assert Path(payload["buttons"][1]["resolved_template"]) == Path("copy/assets/templates/boost.png")
 
 
 def test_starter_quotes_awkward_names(run_json):

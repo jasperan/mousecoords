@@ -137,8 +137,8 @@ def test_playing_a_recording_gives_the_same_recording(display, tmp_path):
 
     def record(name, action):
         command = [sys.executable, "-m", "mousecoords", "record", "-o", name]
-        process = subprocess.Popen(command, env=display, cwd=tmp_path)
-        time.sleep(2)
+        process = subprocess.Popen(command, env=display, cwd=tmp_path, stderr=subprocess.PIPE, text=True)
+        assert "Recording" in process.stderr.readline()
         subprocess.run([sys.executable, *action], env=display, cwd=tmp_path, check=True)
         time.sleep(0.3)
         escape = "from mousecoords.inputs import LiveInput as L; d = L(False); d.key('esc', True); d.key('esc', False)"

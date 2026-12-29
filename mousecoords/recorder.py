@@ -150,11 +150,10 @@ class Recorder:
         self._start = clock()
         self._down: set[str] = set()  # keys and buttons pressed since the start
 
-    def record(self) -> Macro:
-        """Record until ESC or Ctrl+C."""
+    def record(self, on_ready: Callable[[], None] = lambda: None) -> Macro:
+        """Record until ESC or Ctrl+C. ``on_ready`` is called once input is being seen."""
         from pynput import keyboard, mouse
 
-        self._start = self._clock()
         listeners = [
             mouse.Listener(
                 on_click=self.on_click,
@@ -165,6 +164,10 @@ class Recorder:
         ]
         for listener in listeners:
             listener.start()
+        for listener in listeners:
+            listener.wait()
+        self._start = self._clock()
+        on_ready()
         try:
             while not self.done.wait(0.1):
                 pass

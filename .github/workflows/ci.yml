@@ -3,6 +3,8 @@ on:
   push:
     branches: [main]
   pull_request:
+env:
+  UV_PYTHON_PREFERENCE: only-managed  # Ubuntu's own Python has no tkinter
 permissions:
   contents: read
 jobs:
@@ -27,6 +29,11 @@ jobs:
       - run: uv run ruff check
       - run: uv run ruff format --check
       - run: uv run pytest -ra
+      - name: Play the demo on the real desktop
+        if: runner.os != 'Linux'
+        run: |
+          uv run mousecoords doctor
+          uv run mousecoords demo smoke
       - name: Play the demo from an installed wheel
         if: runner.os == 'Linux'
         run: |

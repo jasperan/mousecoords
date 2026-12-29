@@ -10,6 +10,7 @@ import tempfile
 from collections.abc import Iterator
 from importlib import import_module
 from queue import Empty, Queue
+from types import ModuleType
 from typing import Protocol
 
 from .config import Action
@@ -123,9 +124,12 @@ def allow_missing_xauthority() -> None:
 def load_pyautogui():
     """Import pyautogui, which connects to the display while being imported."""
     allow_missing_xauthority()
+    # It imports mouseinfo, a separate program we never open. On Linux that ends the whole
+    # process when tkinter is missing, which clicking does not need.
+    sys.modules.setdefault("mouseinfo", ModuleType("mouseinfo"))
     try:
         return import_module("pyautogui")
-    except (Exception, SystemExit) as exc:  # its mouseinfo dependency exits when tkinter is missing
+    except Exception as exc:
         if sys.platform.startswith("linux") and not os.environ.get("DISPLAY"):
             reason = "DISPLAY is not set"
         else:

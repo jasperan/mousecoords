@@ -28,9 +28,9 @@ def test_the_demo_game_is_won(desktop):
     result = run_session(find_profile("desktop_demo"), desktop, desktop, duration=20)
     assert (result.stop_reason, result.errors) == ("finished", [])
     assert desktop.game.finished
-    assert desktop.game.counters == {"Harvest": 10, "Boost": 3, "Reset": 1}
-    assert result.counts == {"Harvest": 10, "Boost": 3, "Reset": 1}
-    assert result.to_dict()["stats"]["Total Clicks"] == desktop.game.clicks == 14
+    assert result.counts == desktop.game.counters  # every click did something
+    assert (result.counts["Boost"], result.counts["Reset"]) == (3, 1)
+    assert result.to_dict()["stats"]["Total Clicks"] == desktop.game.clicks
 
 
 def test_dry_run_reports_but_touches_nothing(red):

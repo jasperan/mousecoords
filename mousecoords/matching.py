@@ -7,76 +7,87 @@ import numpy as np
 from PIL import Image
 
 _MAX_CANDIDATES = 60
+_AS_GOOD = 0.03  # matches this close to the best one are considered equally good
+_USUAL_DIFFERENCE = 14  # from scaling, smoothing and compression, averaged over a small area
+
+Place = tuple[int, int, float]  # left, top, score from 0 to 1
 
 
-def match(region, template: Image.Image) -> tuple[int, int, float]:
-    """The best place for a template in a BGR array: left, top and a score from 0 to 1.
+def match(region, template: Image.Image) -> list[Place]:
+    """The best place for a template in a BGR array, and every other place that is as good.
 
-    The score is OpenCV's normalised correlation lowered by the color difference.
-    Correlation alone ignores brightness and hue, so a grayed-out button would score
-    like the enabled one.
+    OpenCV's normalized correlation finds the shape. It ignores brightness and hue, so the
+    score is lowered by the worst color difference in any part of the match. Otherwise a
+    disabled button, where only the label is paler, would score like the enabled one.
     """
     pattern = np.asarray(template)[:, :, ::-1].copy()
     if pattern.std(axis=(0, 1)).max() < 1:
-        # Correlation is undefined for a flat color (OpenCV reports a perfect match
-        # everywhere), so compare the colors themselves.
-        squares = cv2.matchTemplate(region, pattern, cv2.TM_SQDIFF)
-        value, _, (left, top), _ = cv2.minMaxLoc(squares)
-        return left, top, _color_factor((max(value, 0) / pattern.size) ** 0.5)
-    return _match_pattern(region, pattern)
+        return [_match_flat(region, pattern)]
 
-
-def _match_pattern(region, pattern) -> tuple[int, int, float]:
-    """Look for candidates in gray at half size, then score those in full color.
-
-    About 20 times faster than a full color search on a whole screen. When there are too
-    many candidates to be sure, or the pattern has little contrast in gray, search in full.
-    """
     gray = cv2.cvtColor(pattern, cv2.COLOR_BGR2GRAY)
-    if gray.std() < 8:
-        return _search(region, pattern, region, pattern, 1)
-    coarse_region, coarse_pattern, step = cv2.cvtColor(region, cv2.COLOR_BGR2GRAY), gray, 1
-    if min(gray.shape) >= 24:
-        step = 2
-        coarse_region = cv2.resize(coarse_region, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
-        coarse_pattern = cv2.resize(gray, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
-        if any(small > large for small, large in zip(coarse_pattern.shape, coarse_region.shape)):
-            return _search(region, pattern, region, pattern, 1)
-    left, top, score = _search(region, pattern, coarse_region, coarse_pattern, step)
-    if score < 0:  # undecided
-        return _search(region, pattern, region, pattern, 1)
-    return left, top, score
+    places = None
+    if gray.std() >= 8:
+        # Look for candidates in gray, at half size when the template is large enough. This
+        # is about 20 times faster than searching a whole screen in color.
+        gray_region, step = cv2.cvtColor(region, cv2.COLOR_BGR2GRAY), 1
+        if min(gray.shape) >= 24:
+            half = {"dsize": None, "fx": 0.5, "fy": 0.5, "interpolation": cv2.INTER_AREA}
+            small_region, small = cv2.resize(gray_region, **half), cv2.resize(gray, **half)
+            if small.shape[0] <= small_region.shape[0] and small.shape[1] <= small_region.shape[1]:
+                gray_region, gray, step = small_region, small, 2
+        places = _search(region, pattern, gray_region, gray, step)
+    if places is None:
+        places = _search(region, pattern, region, pattern, 0)
+    return places
 
 
-def _search(region, pattern, coarse_region, coarse_pattern, step):
-    """Score the peaks of a correlation map in full color. Returns a score of -1 when there are too many."""
+def _match_flat(region, pattern) -> Place:
+    """Correlation is undefined for a flat color (OpenCV calls it perfect everywhere): compare colors."""
+    squares = cv2.matchTemplate(region, pattern, cv2.TM_SQDIFF)
+    value, _, (left, top), _ = cv2.minMaxLoc(squares)
+    return left, top, max(0.0, 1 - 2 * (max(value, 0) / pattern.size) ** 0.5 / 255)
+
+
+def _search(region, pattern, coarse_region, coarse_pattern, step: int) -> list[Place] | None:
+    """Score the peaks of a correlation map in full color.
+
+    ``step`` is the scale of the map, or 0 when it is already in full color. Returns None when
+    a coarse map has too many peaks to be sure that the right ones were scored.
+    """
     height, width = pattern.shape[:2]
     scores = cv2.matchTemplate(coarse_region, coarse_pattern, cv2.TM_CCOEFF_NORMED)
     scores[~np.isfinite(scores)] = -1
     clear_y, clear_x = max(1, coarse_pattern.shape[0] // 4), max(1, coarse_pattern.shape[1] // 4)
-    best = (0, 0, 0.0)
-    exact = coarse_pattern is pattern
-    count = 0
+    margin, scale = 2 * step + (step > 0), step or 1  # a coarse peak can be off by a step or two
+    found: dict[tuple[int, int], float] = {}
+    best = 0.0
     while True:
         _, peak, _, (column, row) = cv2.minMaxLoc(scores)
-        # A color score is never above its peak in a color map; a gray map is only a hint.
-        if peak <= (best[2] if exact else 0.5) and count:
-            return best
-        if not exact and count >= _MAX_CANDIDATES:
-            return best if best[2] > 0.95 else (0, 0, -1.0)
-        margin = 0 if exact else 2 * step + 1  # a coarse peak can be off by a step or two
-        top, left = max(0, row * step - margin), max(0, column * step - margin)
-        window = region[top : row * step + height + margin, left : column * step + width + margin]
-        _, value, _, (dx, dy) = cv2.minMaxLoc(np.nan_to_num(cv2.matchTemplate(window, pattern, cv2.TM_CCOEFF_NORMED)))
-        patch = window[dy : dy + height, dx : dx + width]
-        score = max(0.0, min(value, 1.0)) * _color_factor(float(cv2.absdiff(patch, pattern).mean()))
-        if score > best[2]:
-            best = (left + dx, top + dy, score)
-        if best[2] > 0.999:
-            return best
+        # A final score is never above its peak in a full color map. A coarse map only hints.
+        if found and peak <= (0.5 if step else best - _AS_GOOD):
+            break
+        if len(found) >= _MAX_CANDIDATES:
+            if step:
+                return None
+            break
+        top, left = max(0, row * scale - margin), max(0, column * scale - margin)
+        window = region[top : row * scale + height + margin, left : column * scale + width + margin]
+        place = _score(window, pattern)
+        key = (top + place[1], left + place[0])
+        found[key] = max(place[2], found.get(key, 0.0))
+        best = max(best, place[2])
         scores[max(0, row - clear_y) : row + clear_y + 1, max(0, column - clear_x) : column + clear_x + 1] = -1
-        count += 1
+    places = [(left, top, score) for (top, left), score in found.items() if score >= best - _AS_GOOD]
+    return sorted(places, key=lambda place: -place[2])
 
 
-def _color_factor(difference: float) -> float:
-    return max(0.0, 1.0 - 2.0 * difference / 255.0)
+def _score(window, pattern) -> Place:
+    """The best spot for a pattern in a window that is only a little larger."""
+    height, width = pattern.shape[:2]
+    correlation = cv2.matchTemplate(window, pattern, cv2.TM_CCOEFF_NORMED)
+    correlation[~np.isfinite(correlation)] = -1
+    _, value, _, (left, top) = cv2.minMaxLoc(correlation)
+    difference = cv2.absdiff(window[top : top + height, left : left + width], pattern).max(axis=2)
+    side = min(15, max(3, min(height, width) // 2))
+    worst = float(cv2.blur(difference, (side, side)).max())
+    return left, top, max(0.0, min(value, 1.0)) * max(0.0, 1 - max(0.0, worst - _USUAL_DIFFERENCE) / 100)

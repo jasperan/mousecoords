@@ -2,9 +2,12 @@
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import textwrap
+
+import pytest
 
 
 def python(code, **environment):
@@ -64,19 +67,25 @@ def test_doctor_without_a_display_reports_and_fails():
     assert "display" in [failure["name"] for failure in report["required_failures"]]
 
 
-def test_missing_tkinter_is_an_error_not_an_exit():
-    # pyautogui's mouseinfo dependency calls sys.exit() when tkinter is missing on Linux.
-    result = python(
-        """
+@pytest.mark.skipif(not (sys.platform.startswith("linux") and shutil.which("xvfb-run")), reason="needs xvfb-run")
+def test_the_mouse_works_without_tkinter():
+    # Ubuntu's Python has no tkinter, and pyautogui's mouseinfo dependency then ends the process.
+    code = """if True:
         import sys
         sys.modules["tkinter"] = None
         from mousecoords.cli import main
         raise SystemExit(main(["coords", "--once", "--json"]))
-        """,
-        DISPLAY=":987",
-    )
+        """
+    result = subprocess.run(["xvfb-run", "-a", sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    assert set(json.loads(result.stdout)) == {"x", "y", "rgb"}
+
+
+def test_an_unreachable_display_is_one_line():
     if not sys.platform.startswith("linux"):
         return
+    code = "from mousecoords.cli import main; raise SystemExit(main(['coords', '--once', '--json']))"
+    result = python(code, DISPLAY=":987")
     assert result.returncode == 1
     assert json.loads(result.stdout)["ok"] is False
     assert "Traceback" not in result.stderr
