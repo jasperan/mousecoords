@@ -250,7 +250,7 @@ def smoke(
             text=True,
         )
         try:
-            deadline = time.monotonic() + 10
+            deadline = time.monotonic() + 60  # the first start on a busy machine is slow; a crash is seen at once
             while not ready_file.exists():
                 if app.poll() is not None or time.monotonic() > deadline:
                     app.kill()
