@@ -197,6 +197,14 @@ def launch(
             save()
             root.destroy()
 
+    def settle() -> None:
+        """Move the contents to where the profile expects them: macOS keeps the title bar."""
+        shift = [wanted - actual for wanted, actual in zip(position, (root.winfo_rootx(), root.winfo_rooty()))]
+        if any(shift):
+            root.geometry(f"+{position[0] + shift[0]}+{position[1] + shift[1]}")
+            root.focus_force()
+        root.after(200, ready)
+
     def ready() -> None:
         save()
         if ready_file is not None:
@@ -211,7 +219,7 @@ def launch(
     root.bind("<Escape>", close)
     show()
     keep_signals_alive()
-    root.after(200, ready)
+    root.after(200, settle)
     if duration:
         root.after(int(duration * 1000), close)
     root.mainloop()
