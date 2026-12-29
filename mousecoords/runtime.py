@@ -330,9 +330,11 @@ def run_session(
                     note_once(f"{target.name} is covered by the window '{above}'. Not clicking through it.")
                     continue
                 status.status = "found"
-                stale = True
                 if act(target, detection, frame) or target.priority:
                     break
+                # Only a real action can have changed the screen. Dry runs and
+                # "none" targets leave it alone, so reuse this frame for the next target.
+                stale = not dry_run and target.action.type != "none"
         except WindowNotFound as exc:
             window_missing = str(exc)
             note_once(f"{exc} Waiting for it.")

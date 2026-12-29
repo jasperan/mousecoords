@@ -58,6 +58,17 @@ def test_one_capture_serves_every_target_until_something_is_clicked(red, device)
     assert red.grabs == 2
 
 
+def test_dry_run_and_none_targets_do_not_force_a_new_capture(red, device):
+    targets = [color_target(f"T{i}") for i in range(10)]
+    run_session(make_profile(*targets), red, None, once=True, dry_run=True)
+    assert red.grabs == 1
+
+    red.grabs = 0
+    quiet = [color_target(f"T{i}", type="none") for i in range(10)]
+    run_session(make_profile(*quiet), red, device, once=True)
+    assert red.grabs == 1
+
+
 def test_a_transition_ends_the_cycle(red, device):
     profile = make_profile(
         color_target("A"),
