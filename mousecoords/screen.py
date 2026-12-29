@@ -54,7 +54,10 @@ class Frame:
         """The frame as an OpenCV array, converted once."""
         import numpy as np
 
-        return np.asarray(self.image)[:, :, ::-1].copy()
+        # Pillow's raw encoder swaps the channels in C and copies the pixels once;
+        # NumPy's negative-stride copy would walk every pixel in slow loops.
+        data = self.image.tobytes("raw", "BGR")
+        return np.frombuffer(data, dtype=np.uint8).reshape(self.image.height, self.image.width, 3)
 
 
 class Screen(Protocol):
