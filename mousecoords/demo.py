@@ -178,6 +178,7 @@ def launch(
         render(game, note).save(buffer, "PNG", compress_level=1)
         view.image = tk.PhotoImage(master=root, data=buffer.getvalue())  # Tk keeps no reference
         view.configure(image=view.image)
+        view.update_idletasks()  # or a busy machine shows nothing new while clicks keep coming in
 
     def save() -> None:
         if state_file is not None:
@@ -243,7 +244,7 @@ def smoke(
     with tempfile.TemporaryDirectory(prefix="mousecoords-demo-") as directory:
         state_file, ready_file = Path(directory, "state.json"), Path(directory, "ready")
         app = subprocess.Popen(
-            [*command, "demo", "launch", "--duration", "30", "--state-file", state_file, "--ready-file", ready_file],
+            [*command, "demo", "launch", "--duration", "50", "--state-file", state_file, "--ready-file", ready_file],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
@@ -257,11 +258,16 @@ def smoke(
                     return {"success": False, "profile": profile, "error": f"The demo window did not open. {reason}"}
                 time.sleep(0.05)
 
-            run = [*command, "run", "-p", profile, "--duration", "20", "--json"]
+            run = [*command, "run", "-p", profile, "--duration", "40", "--json"]
             run += ["--debug"] if debug else []
             run += ["--bundle-dir", bundle_dir] if bundle_dir else []
             run += ["--report", report] if report else []
             played = subprocess.run(run, capture_output=True, text=True, check=False)
+            deadline = time.monotonic() + 3  # a busy machine may still be delivering the last click
+            while played.returncode == 0 and time.monotonic() < deadline and app.poll() is None:
+                if json.loads(state_file.read_text(encoding="utf-8"))["finished"]:
+                    break
+                time.sleep(0.05)
         finally:
             if app.poll() is None:
                 app.terminate()

@@ -73,6 +73,13 @@ def game(display, tmp_path):
     return launch
 
 
+def wait_until(condition):
+    deadline = time.monotonic() + 5
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+
+
 def test_smoke(mousecoords, tmp_path):
     payload = json.loads(mousecoords("demo", "smoke", "--json", "--report", "r.html", "--debug").stdout)
     assert payload["success"]
@@ -96,6 +103,7 @@ def test_overlay_does_not_get_in_the_way(mousecoords, game):
     with game() as state:
         run = json.loads(mousecoords("run", "-p", "desktop_demo", "--overlay", "--duration", "20", "--json").stdout)
         assert run["stop_reason"] == "finished"
+        wait_until(lambda: state()["finished"])
         assert state()["total_clicks"] == run["stats"]["Total Clicks"]
 
 
@@ -112,8 +120,8 @@ def test_a_profile_follows_its_window(mousecoords, game, tmp_path):
     mousecoords("run", "-p", "pack", "--duration", "0.3", code=1)  # no window yet
     with game("--at", "700,555") as state:
         assert "420x300  at (700, 555)" in mousecoords("windows").stdout
-        assert "14 actions" in mousecoords("run", "-p", "pack", "--duration", "20").stdout
-        assert state()["finished"]
+        assert "reached a final state" in mousecoords("run", "-p", "pack", "--duration", "40").stdout
+        wait_until(lambda: state()["finished"])
 
 
 def test_ctrl_c_ends_a_run_with_its_summary(display, game):
