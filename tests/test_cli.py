@@ -145,7 +145,7 @@ def test_capture_from_an_image_is_found_again(workspace, capsys, run_json):
         ["run", "--dry-run"],
         ["profile", "inspect"],
         ["run", "-p", "desktop_demo", "--dry-run", "--state", "nope"],
-        ["run", "-p", "desktop_demo", "--dry-run", "--report", "/proc/none/r.html"],
+        ["run", "-p", "desktop_demo", "--dry-run", "--report", REFERENCE + "/r.html"],
         ["capture", "--image", REFERENCE, "--region", "0,0,4,4", "-n", "../escape"],
         ["profile", "inspect", "desktop_demo", "--image", "none.png"],
         ["profile", "inspect", "desktop_demo", "--reference", "--annotate", "x.nope"],

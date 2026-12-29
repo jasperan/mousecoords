@@ -129,12 +129,14 @@ def test_ctrl_c_ends_a_run_with_its_summary(display, game):
 
 @pytest.mark.skipif(not find_spec("pynput"), reason="pynput is not installed")
 def test_playing_a_recording_gives_the_same_recording(display, tmp_path):
+    # The pauses are there because the mouse and the keyboard are heard by two threads.
     (tmp_path / "act.py").write_text(
+        "from time import sleep\n"
         "from mousecoords.inputs import LiveInput\n"
         "d = LiveInput(failsafe=False)\n"
-        "d.button(100, 100, 'right', True); d.button(300, 200, 'right', False)\n"
+        "d.button(100, 100, 'right', True); d.button(300, 200, 'right', False); sleep(0.2)\n"
         "[d.key(k, True) for k in ('ctrlleft', 'c')]; [d.key(k, False) for k in ('c', 'ctrlleft')]\n"
-        "d.key('pageup', True); d.key('pageup', False); d.scroll(300, 200, 0, -2); d.click(50, 60)\n"
+        "d.key('pageup', True); d.key('pageup', False); sleep(0.2); d.scroll(300, 200, 0, -2); d.click(50, 60)\n"
     )
 
     def record(name, action):

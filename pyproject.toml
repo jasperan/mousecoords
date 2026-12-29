@@ -58,6 +58,7 @@ mousecoords = ["profiles/*.yaml", "profiles/*/profile.yaml", "profiles/*/assets/
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+faulthandler_timeout = 60
 
 [tool.ruff]
 line-length = 120

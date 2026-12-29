@@ -9,6 +9,7 @@ permissions:
   contents: read
 jobs:
   test:
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -28,7 +29,7 @@ jobs:
       - run: uv sync --locked
       - run: uv run ruff check
       - run: uv run ruff format --check
-      - run: uv run pytest -ra
+      - run: uv run pytest -v
       - name: Play the demo on the real desktop
         if: runner.os != 'Linux'
         run: |
