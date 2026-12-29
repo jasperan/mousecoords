@@ -197,13 +197,15 @@ def launch(
             save()
             root.destroy()
 
-    def settle() -> None:
+    def settle(x: int = position[0], y: int = position[1], tries: int = 20) -> None:
         """Move the contents to where the profile expects them: macOS keeps the title bar."""
-        shift = [wanted - actual for wanted, actual in zip(position, (root.winfo_rootx(), root.winfo_rooty()))]
-        if any(shift):
-            root.geometry(f"+{position[0] + shift[0]}+{position[1] + shift[1]}")
-            root.focus_force()
-        root.after(200, ready)
+        right, down = position[0] - root.winfo_rootx(), position[1] - root.winfo_rooty()
+        if (right, down) == (0, 0) or not tries:
+            ready()
+            return
+        x, y = x + right, y + down
+        root.geometry(f"+{x}+{y}")
+        root.after(150, settle, x, y, tries - 1)
 
     def ready() -> None:
         save()
