@@ -19,6 +19,7 @@ LOG_LINES = 8
 _STATUS = {
     "found": ("found", "bold green"),
     "missing": ("not seen", "dim"),
+    "covered": ("covered", "red"),
     "cooldown": ("cooldown", "yellow"),
     "limit": ("limit reached", "magenta"),
     "waiting": ("waiting", "dim"),
@@ -52,7 +53,7 @@ class Dashboard(Observer):
             self._statuses[status.name] = status
             if status.detection and status.detection.best:
                 best = status.detection.best
-                self._seen[status.name] = f"{best.selector.type}  {best.detail}"
+                self._seen[status.name] = best.detail
         self._draw()
 
     def acted(self, record, detection, frame) -> None:

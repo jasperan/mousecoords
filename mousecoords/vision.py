@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from functools import cache
@@ -23,6 +24,7 @@ class Match:
 
     rect: Rect
     score: float
+    text: str = ""
 
 
 def load_template(path: str | Path) -> Image.Image:
@@ -35,20 +37,31 @@ def load_template(path: str | Path) -> Image.Image:
 # ----------------------------------------------------------------------
 
 
-def match_template(frame: Frame, template: Image.Image, rect: Rect | None = None) -> Match | None:
-    """Find the best match for a template, or None when it does not fit in the area.
+def match_template(frame: Frame, template: Image.Image, needed: float, rect: Rect | None = None) -> list[Match]:
+    """Every match that scores enough, in reading order, or else the best one. Empty when it does not fit.
 
-    Without OpenCV only a pixel for pixel copy counts.
+    Without OpenCV only pixel for pixel copies count.
     """
     area = frame.clip(rect)
     if template.width > area[2] or template.height > area[3]:
-        return None
+        return []
     opencv = _opencv()
     if opencv is None:
-        return _match_exact(frame, template, area)
+        return reading_order(_match_exact(frame, template, area))
     x, y, width, height = area
-    left, top, score = opencv.match(frame.bgr[y : y + height, x : x + width], template)
-    return Match((x + left, y + top, *template.size), score)
+    places = opencv.match(frame.bgr[y : y + height, x : x + width], template, needed)
+    return reading_order([Match((x + left, y + top, *template.size), score) for left, top, score in places])
+
+
+def reading_order(matches: list[Match]) -> list[Match]:
+    """Sort from the top left, line by line, whatever the scores and small misalignments."""
+    lines: list[list[Match]] = []
+    for match in sorted(matches, key=lambda match: match.rect[1]):
+        if lines and match.rect[1] - lines[-1][0].rect[1] < match.rect[3] / 2:
+            lines[-1].append(match)
+        else:
+            lines.append([match])
+    return [match for line in lines for match in sorted(line, key=lambda match: match.rect[0])]
 
 
 @cache
@@ -61,7 +74,7 @@ def _opencv():
     return matching
 
 
-def _match_exact(frame: Frame, template: Image.Image, area: Rect) -> Match | None:
+def _match_exact(frame: Frame, template: Image.Image, area: Rect) -> list[Match]:
     """Pixel-exact search for installs without OpenCV."""
     x, y, width, height = area
     region = frame.crop(area)
@@ -69,8 +82,9 @@ def _match_exact(frame: Frame, template: Image.Image, area: Rect) -> Match | Non
     stride, pattern_stride = width * 3, template.width * 3
     pattern = template.tobytes()
     first_row = pattern[:pattern_stride]
+    found: list[Match] = []
     position = screen.find(first_row)
-    while position >= 0:
+    while position >= 0 and len(found) < 100:
         top, column = divmod(position, stride)
         if top > height - template.height:
             break
@@ -78,9 +92,9 @@ def _match_exact(frame: Frame, template: Image.Image, area: Rect) -> Match | Non
             left = column // 3
             box = (left, top, left + template.width, top + template.height)
             if region.crop(box).tobytes() == pattern:
-                return Match((x + left, y + top, *template.size), 1.0)
+                found.append(Match((x + left, y + top, *template.size), 1.0))
         position = screen.find(first_row, position + 1)
-    return Match((x, y, *template.size), 0.0)
+    return found or [Match((x, y, *template.size), 0.0)]
 
 
 # ----------------------------------------------------------------------
@@ -140,50 +154,91 @@ def parse_number(text: str) -> float | None:
     return float(found.group().replace(",", "")) if found else None
 
 
-def find_text(frame: Frame, text: str, rect: Rect | None = None) -> Match | None:
-    """Find a word or phrase on the screen, ignoring case. The score is its similarity."""
+def find_text(frame: Frame, text: str, rect: Rect | None = None) -> list[Match]:
+    """Where a word or phrase is on the screen, ignoring case; the closest text when it is not.
+
+    Words must be equal, except for letters OCR cannot tell apart, like O and 0. Similar is
+    not good enough: "Uninstall" is close to "Install". An exact label scores 1, the same
+    words inside a longer line 0.96, and anything else its similarity.
+    """
     area = frame.clip(rect)
     if area[2] < 1 or area[3] < 1:
-        return None
-    image = frame.crop(area)
-    scale = 2 if image.height > 150 else 3
-    best: Match | None = None
-    for prepare in (_light_strokes, _dark_strokes, _prepare):
-        match = _find_phrase(prepare(image, scale), text)
-        if match and (best is None or match.score > best.score):
-            x, y, width, height = match.rect
-            place = (area[0] + x // scale, area[1] + y // scale, width // scale, height // scale)
-            best = Match(place, match.score)
-        if best and best.score > 0.95:
-            break
+        return []
+    if area not in frame.words:
+        frame.words[area] = _read_lines(frame.crop(area))
+    wanted = [_normalize(word) for word in text.split()]
+    found = [match for line in frame.words[area] if (match := _find_phrase(line, wanted))]
+    best = max((match.score for match in found), default=0.0)
+    if best < _INSIDE_LINE:
+        found = [match for match in found if match.score == best][:1]
+    matches: list[Match] = []
+    for match in found:  # the passes see the same text
+        if match.score == best and not any(_overlaps(match.rect, other.rect) for other in matches):
+            matches.append(match)
+    x, y = area[:2]
+    return reading_order([Match((x + m.rect[0], y + m.rect[1], *m.rect[2:]), m.score, m.text) for m in matches])
+
+
+_INSIDE_LINE = 0.96
+_LOOKALIKES = str.maketrans("01i|!", "ollll")
+
+
+def _normalize(word: str) -> str:
+    stripped = word.strip(".,:;…\"'()[]<>*•-_").casefold() or word
+    return stripped.translate(_LOOKALIKES)
+
+
+def _find_phrase(line: list[tuple[str, Rect]], wanted: list[str]) -> Match | None:
+    """The part of a line of words most like a phrase."""
+    seen = [_normalize(word) for word, _ in line]
+    phrase, best = " ".join(wanted), None
+    for start in range(max(1, len(line) - len(wanted) + 1)):
+        group = slice(start, start + len(wanted))
+        if seen[group] == wanted:
+            score = 1.0 if len(seen) == len(wanted) else _INSIDE_LINE
+        else:
+            score = min(0.94, SequenceMatcher(None, phrase, " ".join(seen[group])).ratio())
+        if best is None or score > best.score:
+            words = line[group]
+            left, top = min(rect[0] for _, rect in words), min(rect[1] for _, rect in words)
+            right = max(rect[0] + rect[2] for _, rect in words)
+            bottom = max(rect[1] + rect[3] for _, rect in words)
+            best = Match((left, top, right - left, bottom - top), score, " ".join(word for word, _ in words))
     return best
 
 
-def _find_phrase(image: Image.Image, text: str) -> Match | None:
+def _overlaps(first: Rect, second: Rect) -> bool:
+    return (
+        first[0] < second[0] + second[2]
+        and second[0] < first[0] + first[2]
+        and first[1] < second[1] + second[3]
+        and second[1] < first[1] + first[3]
+    )
+
+
+def _read_lines(image: Image.Image) -> list[list[tuple[str, Rect]]]:
+    """Every line of text in an image, as words and where they are.
+
+    Three passes at the same time, because each reads some text the others miss.
+    """
     pytesseract = _tesseract()
-    try:
-        data = pytesseract.image_to_data(image, config="--psm 11", output_type=pytesseract.Output.DICT)
-    except pytesseract.TesseractNotFoundError as exc:
-        raise OcrUnavailable(_NO_PROGRAM) from exc
+    scale = 2 if image.height > 150 else 3
 
-    lines: dict[tuple, list[int]] = {}
-    for index, word in enumerate(data["text"]):
-        if word.strip():
-            key = (data["block_num"][index], data["par_num"][index], data["line_num"][index])
-            lines.setdefault(key, []).append(index)
+    def read(prepare) -> dict:
+        try:
+            prepared = prepare(image, scale)
+            return pytesseract.image_to_data(prepared, config="--psm 11", output_type=pytesseract.Output.DICT)
+        except pytesseract.TesseractNotFoundError as exc:
+            raise OcrUnavailable(_NO_PROGRAM) from exc
 
-    wanted = " ".join(text.casefold().split())
-    count = len(wanted.split())
-    best: Match | None = None
-    for words in lines.values():
-        for start in range(max(1, len(words) - count + 1)):
-            group = words[start : start + count]
-            seen = " ".join(data["text"][index] for index in group).casefold()
-            score = SequenceMatcher(None, wanted, seen).ratio()
-            if best is None or score > best.score:
-                left = min(data["left"][i] for i in group)
-                top = min(data["top"][i] for i in group)
-                right = max(data["left"][i] + data["width"][i] for i in group)
-                bottom = max(data["top"][i] + data["height"][i] for i in group)
-                best = Match((left, top, right - left, bottom - top), score)
-    return best
+    lines = []
+    with ThreadPoolExecutor(3) as pool:
+        for data in pool.map(read, (_light_strokes, _dark_strokes, _prepare)):
+            grouped: dict[tuple, list] = {}
+            for index, word in enumerate(data["text"]):
+                if word.strip():
+                    key = (data["block_num"][index], data["par_num"][index], data["line_num"][index])
+                    rect = tuple(data[side][index] // scale for side in ("left", "top", "width", "height"))
+                    grouped.setdefault(key, []).append((word, rect))
+            lines += grouped.values()
+    return lines

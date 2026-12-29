@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import sys
+import time
 from functools import cached_property
 from pathlib import Path
 from typing import Protocol
 
 from PIL import Image
 
-from .errors import CaptureError
+from .errors import CaptureError, ExpectedError
 
 Point = tuple[int, int]
 Rect = tuple[int, int, int, int]  # x, y, width, height
@@ -21,6 +22,8 @@ class Frame:
 
     def __init__(self, image: Image.Image):
         self.image = image if image.mode == "RGB" else image.convert("RGB")
+        self.taken_at = time.monotonic()
+        self.words: dict[Rect, list] = {}  # OCR results by area, shared by all text selectors
 
     @property
     def size(self) -> tuple[int, int]:
@@ -58,12 +61,21 @@ class Screen(Protocol):
     def grab(self) -> Frame: ...
 
 
+def use_real_pixels() -> None:
+    """Make Windows report positions in pixels on scaled displays, like its screenshots."""
+    if sys.platform == "win32":
+        import ctypes
+
+        ctypes.windll.user32.SetProcessDPIAware()
+
+
 class LiveScreen:
-    """The real desktop."""
+    """The real desktop: every monitor on X11, the main one on Windows and macOS."""
 
     def grab(self) -> Frame:
         from PIL import ImageGrab
 
+        use_real_pixels()
         try:
             image = ImageGrab.grab()
         except Exception as exc:
@@ -87,7 +99,7 @@ class ImageScreen:
                 with Image.open(image) as opened:
                     image = opened.convert("RGB")
             except (OSError, ValueError, Image.DecompressionBombError) as exc:
-                raise CaptureError(f"Could not read image '{image}': {exc}") from exc
+                raise ExpectedError(f"Could not read image '{image}': {exc}") from exc
         self._frame = Frame(image)
 
     def grab(self) -> Frame:

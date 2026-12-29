@@ -10,6 +10,7 @@ from pathlib import Path
 from threading import Event as ThreadEvent
 
 from .errors import MacroError
+from .files import write_private
 from .inputs import Input
 from .screen import Screen, color_distance
 
@@ -99,16 +100,13 @@ class Macro:
         return self.events[-1].timestamp if self.events else 0.0
 
     def save(self, path: str | Path) -> Path:
-        path = Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
         data = {
             "version": "2.0",
             "event_count": len(self.events),
             "duration": round(self.duration, 4),
             "events": [event.to_dict() for event in self.events],
         }
-        path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-        return path
+        return write_private(path, json.dumps(data, indent=2) + "\n")
 
     @classmethod
     def load(cls, path: str | Path) -> Macro:
@@ -131,12 +129,38 @@ def _event(raw, where: str) -> Event:
     unknown = set(raw) - set(Event.__dataclass_fields__)
     if unknown:
         raise MacroError(f"{where}: unknown key '{sorted(unknown)[0]}'.")
-    if not isinstance(raw.get("timestamp"), (int, float)):
+    if raw.get("timestamp") is None:
         raise MacroError(f"{where}: 'timestamp' must be a number of seconds.")
     for key in _REQUIRED[raw["type"]]:
         if raw.get(key) is None:
             raise MacroError(f"{where}: {raw['type']} needs '{key}'.")
+    for key, (valid, meaning) in _VALUES.items():
+        if raw.get(key) is not None and not valid(raw[key]):
+            raise MacroError(f"{where}: '{key}' must be {meaning}, not {raw[key]!r}.")
     return Event(**raw)
+
+
+def _whole(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _seconds(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value < float("inf")
+
+
+def _color(value) -> bool:
+    return isinstance(value, list) and len(value) == 3 and all(_whole(part) and 0 <= part <= 255 for part in value)
+
+
+_VALUES: dict[str, tuple[Callable, str]] = {
+    "timestamp": (_seconds, "a number of seconds"),
+    "timeout": (_seconds, "a number of seconds"),
+    **dict.fromkeys(("x", "y", "dx", "dy", "color_tolerance"), (_whole, "a whole number")),
+    "button": (lambda value: value in ("left", "middle", "right"), "left, middle or right"),
+    "key": (lambda value: isinstance(value, str), "text"),
+    "pressed": (lambda value: isinstance(value, bool), "true or false"),
+    "check_color": (_color, "three numbers from 0 to 255"),
+}
 
 
 class Recorder:
@@ -166,6 +190,7 @@ class Recorder:
             listener.start()
         for listener in listeners:
             listener.wait()
+        time.sleep(0.2)  # on X11 the first events after that can still be lost
         self._start = self._clock()
         on_ready()
         try:
@@ -192,7 +217,8 @@ class Recorder:
         return False
 
     def on_click(self, x, y, button, pressed) -> None:
-        if self._paired(f"button {button.name}", pressed):
+        # Side buttons cannot be played back on every platform.
+        if button.name in ("left", "middle", "right") and self._paired(f"button {button.name}", pressed):
             self._add(CLICK, x=int(x), y=int(y), button=button.name, pressed=pressed)
 
     def on_scroll(self, x, y, dx, dy) -> None:
@@ -262,8 +288,7 @@ class Player:
             while macro.events and (repeat == 0 or passes < repeat):
                 start = time.monotonic()
                 for index, event in enumerate(macro.events):
-                    wait = start + event.timestamp / speed - time.monotonic()
-                    if self._stop.wait(max(0.0, wait)):
+                    if self._pause(start + event.timestamp / speed):
                         return passes
                     if event.type == CONDITION:
                         start += self._wait_for_color(event)
@@ -275,6 +300,14 @@ class Player:
         finally:
             self._release_all()
         return passes
+
+    def _pause(self, until: float) -> bool:
+        """Wait for a moment. Returns True when stopped, and notices the pointer in a corner."""
+        while (remaining := until - time.monotonic()) > 0:
+            if self._stop.wait(min(remaining, 0.1)):
+                return True
+            self._device.check()
+        return self._stop.is_set()
 
     def _send(self, event: Event, tap: bool) -> None:
         if event.type == MOVE:
@@ -321,7 +354,7 @@ class Player:
                     f"Stopped: pixel ({event.x}, {event.y}) was rgb{actual}, not "
                     f"rgb{tuple(event.check_color)}, for {timeout:g} seconds."
                 )
-            self._stop.wait(0.1)
+            self._pause(time.monotonic() + 0.1)
         return time.monotonic() - started
 
     def _release_all(self) -> None:

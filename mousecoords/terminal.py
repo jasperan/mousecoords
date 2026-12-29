@@ -66,7 +66,9 @@ def print_detections(detections: list[Detection]) -> None:
     """One line per target, and the reason for each miss."""
     width = max((len(clean(d.target.name)) for d in detections), default=0)
     for detection in detections:
-        mark = paint("found  ", "green") if detection.found else paint("missing", "red")
+        mark = paint("found  ", "yellow" if detection.ambiguous else "green")
+        if not detection.found:
+            mark = paint("missing", "red")
         name = clean(detection.target.name).ljust(width)
         best = detection.best
         if best is None:
@@ -85,13 +87,15 @@ ACTION_WORDS = {
     "right_click": "right-click",
     "middle_click": "middle-click",
     "move": "move to",
-    "press": "press keys for",
+    "type": "type into",
+    "scroll": "scroll at",
     "none": "saw",
 }
 
 
 def describe_action(record) -> str:
-    text = f"{ACTION_WORDS[record.action]} {record.button_name} at ({record.x}, {record.y})"
+    verb = f"press {record.keys} for" if record.action == "press" else ACTION_WORDS[record.action]
+    text = f"{verb} {record.button_name} at ({record.x}, {record.y})"
     return text if record.executed else f"would {text}"
 
 

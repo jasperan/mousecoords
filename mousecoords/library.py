@@ -9,7 +9,6 @@ from pathlib import Path
 from .config import Profile, load_profile
 from .errors import ProfileError
 
-DEFAULT_PROFILE = "antimatter_dimensions"
 PROFILES_DIR_VARIABLE = "MOUSECOORDS_PROFILES"
 
 
@@ -41,9 +40,8 @@ def list_profiles() -> list[ProfileEntry]:
     return sorted(found.values(), key=lambda entry: (entry.builtin, entry.name))
 
 
-def find_profile(target: str | None = None) -> Profile:
+def find_profile(target: str) -> Profile:
     """Load a profile by file, pack directory or name."""
-    target = target or DEFAULT_PROFILE
     path = Path(target).expanduser()
     if path.exists() and (path.is_file() or (path / "profile.yaml").is_file()):
         return load_profile(path)

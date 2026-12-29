@@ -22,6 +22,7 @@ from typing import Any
 from PIL import Image, ImageDraw, ImageFont
 
 from .errors import GuiUnavailable
+from .screen import use_real_pixels
 
 WINDOW_TITLE = "mousecoords Demo Lab"
 WINDOW_SIZE = (420, 300)
@@ -158,7 +159,7 @@ def launch(
     try:
         import tkinter as tk
 
-        _use_real_pixels()
+        use_real_pixels()
         root = tk.Tk()
     except Exception as exc:
         raise GuiUnavailable(f"The demo needs a desktop session with tkinter: {exc}.") from exc
@@ -214,13 +215,6 @@ def launch(
     if duration:
         root.after(int(duration * 1000), close)
     root.mainloop()
-
-
-def _use_real_pixels() -> None:
-    if sys.platform == "win32":
-        import ctypes
-
-        ctypes.windll.user32.SetProcessDPIAware()
 
 
 def _write_atomically(path: Path, content: str) -> None:

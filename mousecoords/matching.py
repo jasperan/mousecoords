@@ -7,14 +7,13 @@ import numpy as np
 from PIL import Image
 
 _MAX_CANDIDATES = 60
-_AS_GOOD = 0.03  # matches this close to the best one are considered equally good
-_USUAL_DIFFERENCE = 14  # from scaling, smoothing and compression, averaged over a small area
+_USUAL_DIFFERENCE = 20  # from scaling, smoothing and compression, averaged over a small area
 
 Place = tuple[int, int, float]  # left, top, score from 0 to 1
 
 
-def match(region, template: Image.Image) -> list[Place]:
-    """The best place for a template in a BGR array, and every other place that is as good.
+def match(region, template: Image.Image, needed: float) -> list[Place]:
+    """Every place in a BGR array that matches a template well enough, or else the best one.
 
     OpenCV's normalized correlation finds the shape. It ignores brightness and hue, so the
     score is lowered by the worst color difference in any part of the match. Otherwise a
@@ -35,9 +34,9 @@ def match(region, template: Image.Image) -> list[Place]:
             small_region, small = cv2.resize(gray_region, **half), cv2.resize(gray, **half)
             if small.shape[0] <= small_region.shape[0] and small.shape[1] <= small_region.shape[1]:
                 gray_region, gray, step = small_region, small, 2
-        places = _search(region, pattern, gray_region, gray, step)
+        places = _search(region, pattern, gray_region, gray, step, needed)
     if places is None:
-        places = _search(region, pattern, region, pattern, 0)
+        places = _search(region, pattern, region, pattern, 0, needed)
     return places
 
 
@@ -48,7 +47,7 @@ def _match_flat(region, pattern) -> Place:
     return left, top, max(0.0, 1 - 2 * (max(value, 0) / pattern.size) ** 0.5 / 255)
 
 
-def _search(region, pattern, coarse_region, coarse_pattern, step: int) -> list[Place] | None:
+def _search(region, pattern, coarse_region, coarse_pattern, step: int, needed: float) -> list[Place] | None:
     """Score the peaks of a correlation map in full color.
 
     ``step`` is the scale of the map, or 0 when it is already in full color. Returns None when
@@ -64,7 +63,7 @@ def _search(region, pattern, coarse_region, coarse_pattern, step: int) -> list[P
     while True:
         _, peak, _, (column, row) = cv2.minMaxLoc(scores)
         # A final score is never above its peak in a full color map. A coarse map only hints.
-        if found and peak <= (0.5 if step else best - _AS_GOOD):
+        if found and peak <= (0.5 if step else min(best, needed)):
             break
         if len(found) >= _MAX_CANDIDATES:
             if step:
@@ -77,8 +76,12 @@ def _search(region, pattern, coarse_region, coarse_pattern, step: int) -> list[P
         found[key] = max(place[2], found.get(key, 0.0))
         best = max(best, place[2])
         scores[max(0, row - clear_y) : row + clear_y + 1, max(0, column - clear_x) : column + clear_x + 1] = -1
-    places = [(left, top, score) for (top, left), score in found.items() if score >= best - _AS_GOOD]
-    return sorted(places, key=lambda place: -place[2])
+    kept: list[Place] = []
+    for (top, left), score in sorted(found.items(), key=lambda item: -item[1]):
+        same = any(abs(left - x) < width / 2 and abs(top - y) < height / 2 for x, y, _ in kept)
+        if score >= min(best, needed) and not same:
+            kept.append((left, top, score))
+    return kept
 
 
 def _score(window, pattern) -> Place:
@@ -87,7 +90,15 @@ def _score(window, pattern) -> Place:
     correlation = cv2.matchTemplate(window, pattern, cv2.TM_CCOEFF_NORMED)
     correlation[~np.isfinite(correlation)] = -1
     _, value, _, (left, top) = cv2.minMaxLoc(correlation)
-    difference = cv2.absdiff(window[top : top + height, left : left + width], pattern).max(axis=2)
-    side = min(15, max(3, min(height, width) // 2))
-    worst = float(cv2.blur(difference, (side, side)).max())
-    return left, top, max(0.0, min(value, 1.0)) * max(0.0, 1 - max(0.0, worst - _USUAL_DIFFERENCE) / 100)
+    side = min(15, max(3, min(height, width) // 2)) | 1
+    patch = window[top : top + height, left : left + width]
+    (mean, spread), (wanted_mean, wanted_spread) = _local_color(patch, side), _local_color(pattern, side)
+    worst = float((np.abs(mean - wanted_mean) + np.abs(spread - wanted_spread)).max())
+    return left, top, max(0.0, min(value, 1.0)) * max(0.0, 1 - max(0.0, worst - _USUAL_DIFFERENCE) / 120)
+
+
+def _local_color(image, side: int):
+    """Mean and contrast around every pixel. Unlike the pixels, they hardly change with a shift by half a pixel."""
+    values = image.astype(np.float32)
+    mean = cv2.blur(values, (side, side))
+    return mean, np.sqrt(np.maximum(cv2.blur(values * values, (side, side)) - mean * mean, 0))

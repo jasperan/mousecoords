@@ -1,4 +1,6 @@
 import json
+import os
+import stat
 from types import SimpleNamespace
 
 import pytest
@@ -161,6 +163,7 @@ def test_control_characters_become_letters():
 def test_macro_files_round_trip(tmp_path):
     macro = Macro([Event("mouse_click", 0.5, x=1, y=2, button="left", pressed=True), Event("key_press", 1.25, key="é")])
     path = macro.save(tmp_path / "new" / "m.json")
+    assert os.name == "nt" or stat.S_IMODE(path.stat().st_mode) == 0o600  # it may hold a password
     assert Macro.load(path) == macro
     assert json.loads(path.read_text(encoding="utf-8"))["duration"] == 1.25
 
@@ -172,6 +175,13 @@ def test_macro_files_round_trip(tmp_path):
         ("[]", "no 'events' list"),
         ('{"events": [{"type": "jump", "timestamp": 0}]}', "event 0: unknown type 'jump'"),
         ('{"events": [{"type": "mouse_move", "timestamp": 0, "x": 1}]}', "event 0: mouse_move needs 'y'"),
+        ('{"events": [{"type": "mouse_move", "timestamp": 0, "x": "a", "y": 1}]}', "'x' must be a whole number"),
+        (
+            '{"events": [{"type": "mouse_click", "timestamp": 0, "x": 1, "y": 1, "button": "b8"}]}',
+            "left, middle or right",
+        ),
+        ('{"events": [{"type": "wait", "timestamp": NaN}]}', "'timestamp' must be a number"),
+        ('{"events": [{"type": "condition", "timestamp": 0, "x": 1, "y": 1, "check_color": [1, 2]}]}', "three numbers"),
         ('{"events": [{"type": "wait"}]}', "'timestamp' must be a number"),
         ('{"events": [{"type": "wait", "timestamp": 0, "z": 1}]}', "unknown key 'z'"),
     ],

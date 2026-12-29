@@ -16,6 +16,7 @@ name: {name}
   poll_interval: 0.5      # seconds between looks at the screen
   color_tolerance: 8      # allowed difference per RGB channel
   scale_mode: {scale_mode}
+  park_pointer: true      # move the pointer off a button after clicking, so it is not highlighted
 
 # What to look for. Get entries to paste here from:
 #   mousecoords coords -p {pack} --yaml          a pixel and its color

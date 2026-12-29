@@ -142,6 +142,11 @@ def test_capture_from_an_image_is_found_again(workspace, capsys, run_json):
         ["bundle", "inspect", "none.zip"],
         ["profile", "show", "none"],
         ["profile", "create"],
+        ["run", "--dry-run"],
+        ["profile", "inspect"],
+        ["run", "-p", "desktop_demo", "--dry-run", "--state", "nope"],
+        ["run", "-p", "desktop_demo", "--dry-run", "--report", "/proc/none/r.html"],
+        ["capture", "--image", REFERENCE, "--region", "0,0,4,4", "-n", "../escape"],
         ["profile", "inspect", "desktop_demo", "--image", "none.png"],
         ["profile", "inspect", "desktop_demo", "--reference", "--annotate", "x.nope"],
     ],
@@ -214,3 +219,11 @@ def test_every_command_has_help(capsys):
     assert main([]) == 0
     overview = capsys.readouterr().out
     assert all(f"\n    {command} " in overview for command in commands)
+
+
+def test_the_python_interface():
+    import mousecoords
+
+    seen = mousecoords.look(mousecoords.load("desktop_demo"), REFERENCE)
+    assert [name for name, detection in seen.items() if detection.found] == ["Harvest", "Boost"]
+    assert seen["Harvest"].point == (170, 300)

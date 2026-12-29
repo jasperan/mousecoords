@@ -92,7 +92,7 @@ def test_dashboard_shows_targets_and_reasons():
     run_session(find_profile("desktop_demo"), desktop, desktop, once=True, observers=[dashboard])
     text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", output.getvalue())
     assert "click Harvest at (170, 300)" in text
-    assert re.search(r"Reset\s+not seen\s+-\s+color  off by 157", text)
+    assert re.search(r"Reset\s+not seen\s+-\s+off by 157", text)
 
 
 def test_dashboard_does_not_interpret_names():

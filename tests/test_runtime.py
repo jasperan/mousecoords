@@ -99,6 +99,8 @@ def test_limits_reset_when_the_state_changes(red, device):
         ({"type": "right_click"}, [("click", 10, 10, "right", 1)]),
         ({"type": "middle_click"}, [("click", 10, 10, "middle", 1)]),
         ({"type": "move"}, [("move", 10, 10)]),
+        ({"type": "scroll", "amount": -3}, [("scroll", 10, 10, 0, -3)]),
+        ({"type": "type", "text": "a ${MC_TEST}"}, [("click", 10, 10, "left", 1), ("write", "a secret")]),
         ({"type": "none"}, []),
         (
             {"type": "press", "keys": "ctrl+s"},
@@ -106,7 +108,8 @@ def test_limits_reset_when_the_state_changes(red, device):
         ),
     ],
 )
-def test_actions(red, device, action, calls):
+def test_actions(red, device, action, calls, monkeypatch):
+    monkeypatch.setenv("MC_TEST", "secret")
     result = run_session(make_profile(color_target("A", **action)), red, device, once=True)
     assert device.calls == calls
     assert result.counts == {"A": 1}
@@ -210,3 +213,40 @@ def test_moving_the_window_keeps_the_profile_working(monkeypatch):
 
 def test_format_duration():
     assert [format_duration(s) for s in (5, 65, 3725)] == ["0m05s", "1m05s", "1h02m05s"]
+
+
+FLOW = [{"name": "one", "watch": ["A"], "transitions": {"A": "end"}}, {"name": "end"}]
+
+
+def test_running_out_of_time_before_the_end_is_a_failure(red, device):
+    profile = make_profile(color_target("A", rgb=(0, 0, 255)), states=FLOW)
+    result = run_session(profile, red, device, duration=0.02)
+    assert result.errors == ["Time ran out in state 'one', before a final state."]
+    assert run_session(profile, red, None, dry_run=True, duration=0.02).ok
+
+
+def test_state_timeouts(red, device):
+    missing = color_target("A", rgb=(0, 0, 255))
+    stuck = make_profile(missing, states=[{**FLOW[0], "timeout": 0.02}, FLOW[1]])
+    assert run_session(stuck, red, device).errors == ["State 'one' timed out after 0.02 seconds."]
+
+    log = Log()
+    way_out = make_profile(missing, states=[{**FLOW[0], "timeout": 0.02, "on_timeout": "end"}, FLOW[1]])
+    result = run_session(way_out, red, device, observers=[log])
+    assert (result.stop_reason, result.ok, log.events) == ("finished", True, ["one>end"])
+
+
+def test_starting_in_a_later_state_and_dry_run_hint(red):
+    log = Log()
+    profile = make_profile(color_target("A"), states=[{"name": "zero", "watch": []}, *FLOW])
+    run_session(profile, red, None, dry_run=True, once=True, state="one", observers=[log])
+    assert log.events == ["A", "warning: A would lead to state end. Rehearse that with --state end."]
+
+
+def test_a_spot_that_changed_during_a_slow_look_is_not_clicked(device, monkeypatch):
+    monkeypatch.setattr(runtime, "SLOW_LOOK", 0)
+    red, blue = Image.new("RGB", (30, 30), (255, 0, 0)), Image.new("RGB", (30, 30), (0, 0, 255))
+    result = run_session(make_profile(color_target("A")), StillScreen(red, blue), device, once=True)
+    assert result.counts == {}
+    result = run_session(make_profile(color_target("A")), StillScreen(red), device, once=True)
+    assert result.counts == {"A": 1}

@@ -4,11 +4,17 @@ import pytest
 from PIL import Image, ImageDraw, ImageFont
 
 from mousecoords import vision
-from mousecoords.errors import CaptureError, OcrUnavailable
+from mousecoords.config import TEXT_CONFIDENCE
+from mousecoords.errors import ExpectedError, OcrUnavailable
 from mousecoords.screen import Frame, ImageScreen
-from mousecoords.vision import find_text, match_template, parse_number, read_text
+from mousecoords.vision import find_text, parse_number, read_text
 
 needs_opencv = pytest.mark.skipif(vision._opencv() is None, reason="OpenCV is not installed")
+
+
+def match_template(frame, template, rect=None):
+    """The best match."""
+    return max(vision.match_template(frame, template, 0.8, rect), key=lambda match: match.score, default=None)
 
 
 def button(label, fill, ink, size=(90, 34)):
@@ -142,11 +148,63 @@ def test_labels_are_found_on_any_background(tesseract):
     places = {label: (60, 40 + 80 * index) for index, label in enumerate(labels)}
     frame = screen_with(*((button(label, *labels[label], (140, 40)), places[label]) for label in labels))
     for label, (x, y) in places.items():
-        match = find_text(frame, label)
-        assert match.score > 0.9, label
+        [match] = find_text(frame, label)
+        assert match.score == 1, label
         left, top, width, height = match.rect
         assert x < left and left + width < x + 140 and y < top and top + height < y + 40, label
-    assert find_text(frame, "Quarantine").score < 0.7
+
+
+@pytest.mark.parametrize(
+    ("wanted", "shown"),
+    [("Install", "Uninstall"), ("Row 9", "Row 1"), ("Lock", "Unlock"), ("Delete", "Deleted"), ("Page 1", "Page 2")],
+)
+def test_similar_labels_are_not_the_same(wanted, shown):
+    assert match_words([shown], wanted) == (shown, False)
+
+
+def test_words_match_whatever_ocr_makes_of_them():
+    assert match_words(["0K"], "OK") == ("0K", True)
+    assert match_words(["Cancei"], "Cancel") == ("Cancei", True)
+    assert match_words(["Save..."], "save") == ("Save...", True)
+
+
+def test_a_label_of_its_own_beats_the_word_in_a_sentence():
+    assert match_words(["Press Save to continue", "Save"], "Save") == ("Save", True)
+    assert match_words(["Press Save to continue"], "Save") == ("Save", True)
+
+
+def match_words(lines, wanted):
+    """Look for text on a screen where OCR has read these lines."""
+    frame = screen_with()
+    frame.words[0, 0, 640, 400] = [
+        [(word, (100 * column, 50 * row, 90, 20)) for column, word in enumerate(line.split())]
+        for row, line in enumerate(lines)
+    ]
+    [match] = find_text(frame, wanted)
+    return match.text, match.score >= TEXT_CONFIDENCE
+
+
+def test_equal_matches_come_in_reading_order(matcher):
+    # The order used to depend on which one happened to lie on an even pixel.
+    for shift in range(3):
+        places = [(300, 40 + shift), (40 + shift, 41), (40, 200 + shift)]
+        found = vision.match_template(screen_with(*((START, place) for place in places)), START, 0.8)
+        assert [match.rect[:2] for match in found] == [places[1], places[0], places[2]]
+
+
+@needs_opencv
+@pytest.mark.parametrize("margin", [0, 8, 14])
+def test_a_paler_label_on_the_same_button_does_not_match(margin):
+    enabled, disabled = (button("Save", (217, 217, 217), ink, (130, 60)) for ink in ((0, 0, 0), (163, 163, 163)))
+    template = enabled.crop((margin * 3, margin, 130 - margin * 3, 60 - margin))
+    assert match_template(screen_with((enabled, (200, 200))), template).score > 0.99
+    assert match_template(screen_with((disabled, (200, 200))), template).score < 0.7
+
+
+@needs_opencv
+def test_a_hovered_button_still_matches():
+    normal, hovered = (button("Save", (shade,) * 3, (0, 0, 0)) for shade in (217, 236))
+    assert match_template(screen_with((hovered, (200, 200))), normal).score > 0.8
 
 
 def test_text_in_a_region_is_read(tesseract):
@@ -163,5 +221,5 @@ def test_pixels_outside_the_screen_have_no_colour():
 def test_unreadable_images_are_reported(tmp_path):
     (tmp_path / "x.png").write_text("not an image")
     for name in ("x.png", "missing.png"):
-        with pytest.raises(CaptureError, match=name):
+        with pytest.raises(ExpectedError, match=name):
             ImageScreen(tmp_path / name)

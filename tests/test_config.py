@@ -60,20 +60,29 @@ def test_v2_round_trip_keeps_every_field(tmp_path):
         "name": "full",
         "game": "Title",
         "app": {"window": {"title": "Calc", "title_match": "contains"}, "base_resolution": [800, 600]},
-        "runtime": {"poll_interval": 0.2, "color_tolerance": 7, "scale_mode": "window"},
+        "runtime": {"poll_interval": 0.2, "color_tolerance": 7, "scale_mode": "window", "park_pointer": True},
         "targets": [
             {
                 "name": "T",
                 "selectors": [
                     {"type": "template", "path": "t.png", "confidence": 0.9, "rect": [1, 2, 3, 4], "offset": [5, -6]},
                     {"type": "color", "point": [1, 2], "rgb": [3, 4, 5], "tolerance": 9},
-                    {"type": "text", "text": "Save file"},
+                    {"type": "text", "text": "Save file", "index": 2},
                 ],
-                "action": {"type": "press", "cooldown": 0.5, "keys": "ctrl+s"},
+                "action": {"type": "press", "cooldown": 0.5, "keys": "ctrl+s", "text": "a", "amount": 2},
                 "priority": True,
             }
         ],
-        "states": [{"name": "s", "watch": ["T"], "transitions": {"T": "s"}, "limits": {"T": 2}}],
+        "states": [
+            {
+                "name": "s",
+                "watch": ["T"],
+                "transitions": {"T": "s"},
+                "limits": {"T": 2},
+                "timeout": 5,
+                "on_timeout": "s",
+            }
+        ],
         "regions": [{"name": "r", "rect": [1, 2, 3, 4], "ocr": {"mode": "number"}}],
         "assets": {"reference": "ref.png"},
     }
@@ -103,6 +112,9 @@ def test_v2_round_trip_keeps_every_field(tmp_path):
             "{schema_version: 2, name: x, targets: [{name: T, selectors: [{path: a}]}]}",
             "targets[0].selectors[0]: missing required key 'type'",
         ),
+        ("{name: x, states: [{name: s, watch: [[a]]}]}", "take names"),
+        ("{schema_version: 2, name: x, assets: {reference: 5}}", "assets.reference must be text, got a number"),
+        ("{schema_version: 2, name: x, app: {window: {title: 5}}}", "app.window.title must be text"),
         ("{schema_version: 2, name: x, runtime: {pol_interval: 1}}", "Did you mean 'poll_interval'?"),
     ],
 )

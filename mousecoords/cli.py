@@ -17,7 +17,8 @@ from threading import Event
 from . import __version__
 from .config import REFERENCE, TEMPLATES, Selector, selector_to_data, to_yaml
 from .errors import CaptureError, ExpectedError, ProfileError
-from .library import DEFAULT_PROFILE, find_profile, list_profiles, user_profiles_dir
+from .files import prepare
+from .library import find_profile, list_profiles, user_profiles_dir
 from .terminal import clean, paint, print_error, print_issues, print_json
 
 # ----------------------------------------------------------------------
@@ -51,14 +52,11 @@ def _screen(image: str | None = None):
 
 def _checked_profile(target: str | None):
     """Load a profile and refuse to go on when it is broken."""
-    from .validation import validate_profile
+    from .validation import require_valid
 
-    profile = find_profile(target)
-    result = validate_profile(profile)
-    if not result.ok:
-        details = "\n".join(f"  - {issue.message}" for issue in result.errors)
-        raise ProfileError(f"Profile '{profile.name}' is not valid:\n{details}")
-    return profile
+    if target is None:
+        raise ExpectedError("Say which profile to use.", "List them with: mousecoords profile list")
+    return require_valid(find_profile(target))
 
 
 def _placement(profile, frame):
@@ -100,13 +98,13 @@ def _fraction(text: str) -> float:
 
 def _pick_rect(device) -> tuple[int, int, int, int]:
     """Ask for two corners with the mouse."""
-    from .inputs import key_reader
+    from .inputs import PICK_KEYS, key_reader
 
     corners = []
     with key_reader() as keys:
         for corner in ("one corner", "the opposite corner"):
-            print(f"Point at {corner} and press SPACE (Q quits).", file=sys.stderr)
-            while (pressed := keys.get()) != "space":
+            print(f"Point at {corner} and press SPACE or CTRL (Q quits).", file=sys.stderr)
+            while (pressed := keys.get()) not in PICK_KEYS:
                 if pressed in ("q", "esc"):
                     raise KeyboardInterrupt
             corners.append(device.position())
@@ -123,10 +121,14 @@ def _area(args):
     if args.region is None:
         if args.image:
             raise ExpectedError("--image needs --region X,Y,WIDTH,HEIGHT.")
-        from .inputs import LiveInput
+        from .inputs import LiveInput, pointer_away
 
-        args.region = _pick_rect(LiveInput())
-    frame = screen.grab()
+        device = LiveInput()
+        args.region = _pick_rect(device)
+        with pointer_away(device, screen.grab().size):
+            frame = screen.grab()
+    else:
+        frame = screen.grab()
     if frame.clip(args.region) != args.region:
         raise ExpectedError(f"The region {args.region} is not inside the {frame.size[0]}x{frame.size[1]} screen.")
     return frame, args.region
@@ -143,6 +145,13 @@ def cmd_run(args) -> int:
     from .terminal import PlainOutput, print_summary
 
     profile = _checked_profile(args.profile)
+    if args.state is not None and args.state not in [state.name for state in profile.states]:
+        names = ", ".join(state.name for state in profile.states) or "it has none"
+        raise ExpectedError(f"Profile '{profile.name}' has no state '{args.state}' ({names}).")
+    if args.report:
+        prepare(args.report)  # find out about a bad path before clicking anything
+    if args.debug or args.bundle_dir:
+        Path(args.bundle_dir or "bundles").mkdir(parents=True, exist_ok=True)
     device = None if args.dry_run else LiveInput(failsafe=not args.no_failsafe)
     screen = _screen()
     observers, report = [], None
@@ -168,6 +177,7 @@ def cmd_run(args) -> int:
             once=args.once,
             duration=args.duration,
             ocr=args.ocr,
+            state=args.state,
             stop=stop,
             observers=observers,
         )
@@ -186,6 +196,8 @@ def cmd_run(args) -> int:
         for key, label in (("report_path", "Report"), ("bundle_path", "Debug bundle")):
             if key in payload:
                 print(f"  {label}: {payload[key]}")
+    if result.stop_reason == "interrupted":
+        return 130
     return 0 if result.ok else 1
 
 
@@ -264,7 +276,10 @@ def cmd_profile_show(args) -> int:
 
 
 def _target(args) -> str:
-    return args.target or args.name or args.path or DEFAULT_PROFILE
+    target = args.target or args.name or args.path
+    if target is None:
+        raise ExpectedError("Say which profile to use.", "List them with: mousecoords profile list")
+    return target
 
 
 def cmd_profile_validate(args) -> int:
@@ -349,6 +364,7 @@ def _inspection(profile, image, detections, readings, args) -> dict:
             "detector": best.selector.type,
             "score": best.score,
             "detail": best.detail,
+            "matches": best.alike if detection.found else 0,
             "click_point": {"x": best.point[0], "y": best.point[1]} if best.point else None,
         }
         if best.bounds:
@@ -388,28 +404,32 @@ def _inspection(profile, image, detections, readings, args) -> dict:
 
 
 def cmd_coords(args) -> int:
-    from .inputs import LiveInput, key_reader
+    from .inputs import PICK_KEYS, LiveInput, key_reader, pointer_away
 
     profile = _checked_profile(args.profile) if args.profile else None
     device, screen = LiveInput(), _screen()
-    count = 0
 
     def show() -> None:
-        nonlocal count
         point = device.position()
         frame = screen.grab()
+        hovered = frame.pixel(point)
+        with pointer_away(device, frame.size):
+            frame = screen.grab()
         rgb = frame.pixel(point)
         if rgb is None:
             raise ExpectedError(f"The mouse is at {point}, outside the captured screen.")
+        if rgb != hovered:
+            note = f"Under the pointer it is rgb{hovered}. This is the color without it."
+            print(paint(note, "dim", stream=sys.stderr), file=sys.stderr)
+        x, y = point
         if profile:
             point = _placement(profile, frame).to_profile(point)
-        count += 1
         if args.json:
             import json
 
             print(json.dumps({"x": point[0], "y": point[1], "rgb": list(rgb)}), flush=True)
         elif args.yaml:
-            _print_target(f"target_{count}", Selector(type="color", point=point, rgb=rgb))
+            _print_target(f"target_{x}_{y}", Selector(type="color", point=point, rgb=rgb))
         else:
             from .terminal import swatch
 
@@ -419,10 +439,10 @@ def cmd_coords(args) -> int:
     if args.once:
         show()
         return 0
-    print("SPACE reads the pixel under the mouse. Q or ESC quits.", file=sys.stderr)
+    print("SPACE or CTRL reads the pixel under the mouse. Q or ESC quits.", file=sys.stderr)
     with key_reader() as keys:
         while (pressed := keys.get()) not in ("q", "esc"):
-            if pressed == "space":
+            if pressed in PICK_KEYS:
                 show()
     return 0
 
@@ -436,6 +456,8 @@ def _print_target(name: str, selector: Selector) -> None:
 def cmd_capture(args) -> int:
     frame, rect = _area(args)
     name = args.name or f"button_{rect[0]}_{rect[1]}"
+    if Path(name).name != name:
+        raise ExpectedError(f"'{name}' is not a plain name. Choose the directory with --output.")
     if args.profile:
         directory, reference = find_profile(args.profile).path.parent / TEMPLATES, f"{TEMPLATES}/{name}.png"
     else:
@@ -472,12 +494,12 @@ def cmd_watch(args) -> int:
     if args.region:
         rect = args.region
     elif args.pick:
-        from .inputs import LiveInput, key_reader
+        from .inputs import PICK_KEYS, LiveInput, key_reader
 
         device = LiveInput()
-        print("Point at the pixel to watch and press SPACE.", file=sys.stderr)
+        print("Point at the pixel to watch and press SPACE or CTRL.", file=sys.stderr)
         with key_reader() as keys:
-            while keys.get() != "space":
+            while keys.get() not in PICK_KEYS:
                 pass
         rect = (*device.position(), 1, 1)
     elif args.x is not None and args.y is not None:
@@ -710,10 +732,11 @@ def build_parser() -> argparse.ArgumentParser:
     # Running
     for name, help_text in (("run", "run a profile"), ("automate", "the same as run")):
         sub = add(commands, name, cmd_run, help_text)
-        sub.add_argument("-p", "--profile", help=f"name, YAML file or pack directory (default: {DEFAULT_PROFILE})")
+        sub.add_argument("-p", "--profile", help="name, YAML file or pack directory")
         sub.add_argument("--dry-run", action="store_true", help="look, but do not touch the mouse or keyboard")
         sub.add_argument("--once", action="store_true", help="look once and stop")
         sub.add_argument("--duration", type=_positive, metavar="SECONDS", help="stop after this long")
+        sub.add_argument("--state", metavar="NAME", help="start in this state of the profile")
         sub.add_argument("--report", metavar="FILE", help="write an HTML report with a picture of every action")
         sub.add_argument("--ocr", action="store_true", help="read the profile's text regions")
         sub.add_argument("--overlay", action="store_true", help="frame the targets on the desktop")
@@ -784,7 +807,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_argument("--pick", action="store_true", help="choose the pixel with the mouse")
     sub.add_argument("-t", "--threshold", type=_positive, default=10.0, help="color distance to report (default: 10)")
     sub.add_argument("-i", "--interval", type=_positive, default=0.5, metavar="SECONDS", help="default: 0.5")
-    sub.add_argument("-d", "--duration", type=float, default=0, metavar="SECONDS", help="default: 0, no limit")
+    sub.add_argument("-d", "--duration", type=_seconds, default=0, metavar="SECONDS", help="default: 0, no limit")
     sub.add_argument("--once", action="store_true", help="exit with 0 at the first change, 1 if there was none")
     json_flag(sub, "print one JSON object per change")
     json_flag(add(commands, "windows", cmd_windows, "list window titles and positions"))

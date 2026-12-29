@@ -10,10 +10,12 @@ from dataclasses import dataclass, field
 
 from PIL import Image
 
-from .config import DEFAULT_CONFIDENCE, Profile, Selector, Target
+from .config import DEFAULT_CONFIDENCE, TEXT_CONFIDENCE, Profile, Selector, Target
 from .screen import Frame, Point, Rect, color_distance
-from .vision import find_text, load_template, match_template
+from .vision import Match, find_text, load_template, match_template
 from .windows import WindowInfo, find_window
+
+_AS_GOOD = 0.03  # a match this close to the best one could just as well be the right one
 
 
 @dataclass(frozen=True)
@@ -24,7 +26,7 @@ class Placement:
     scale_y: float = 1.0
     left: int = 0
     top: int = 0
-    bounds: Rect | None = None  # searches stay inside this
+    window: WindowInfo | None = None  # searches stay inside it
 
     def point(self, point: Point) -> Point:
         return (self.left + round(point[0] * self.scale_x), self.top + round(point[1] * self.scale_y))
@@ -34,7 +36,7 @@ class Placement:
 
     def rect(self, rect: Rect | None) -> Rect | None:
         if rect is None:
-            return self.bounds
+            return self.window.rect if self.window else None
         width, height = self.length(rect[2:])
         return (*self.point(rect[:2]), max(1, width), max(1, height))
 
@@ -53,10 +55,10 @@ def place(profile: Profile, screen_size: tuple[int, int], windows: list[WindowIn
     if profile.scale_mode == "screen" and base:
         return Placement(screen_size[0] / base[0], screen_size[1] / base[1])
     if profile.scale_mode == "window":
-        rect = find_window(profile.window, windows).rect
-        left, top, width, height = rect
+        window = find_window(profile.window, windows)
+        left, top, width, height = window.rect
         scale = (width / base[0], height / base[1]) if base else (1.0, 1.0)
-        return Placement(*scale, left, top, rect)
+        return Placement(*scale, left, top, window)
     return Placement()
 
 
@@ -71,6 +73,7 @@ class Attempt:
     point: Point | None = None  # where a click would land
     bounds: Rect | None = None  # the matched area
     actual: tuple | None = None  # color selectors: what is there now
+    alike: int = 1  # how many places matched equally well
 
 
 @dataclass
@@ -88,6 +91,11 @@ class Detection:
     def best(self) -> Attempt | None:
         hit = next((attempt for attempt in self.attempts if attempt.found), None)
         return hit or next(iter(self.attempts), None)
+
+    @property
+    def ambiguous(self) -> bool:
+        """Several places matched and the profile does not say which one is meant."""
+        return self.found and self.best.alike > 1 and self.best.selector.index is None
 
     @property
     def point(self) -> Point | None:
@@ -133,29 +141,41 @@ class Locator:
 
     def _template(self, selector: Selector, frame: Frame, placement: Placement) -> Attempt:
         template = self._load(selector.path, placement)
-        match = match_template(frame, template, placement.rect(selector.rect))
-        if match is None:
-            return Attempt(
-                selector, False, f"the {template.width}x{template.height} image is larger than the search area", 0.0
-            )
-        return self._from_match(selector, match, placement, "match")
+        needed = self.confidence or selector.confidence or DEFAULT_CONFIDENCE
+        matches = match_template(frame, template, needed, placement.rect(selector.rect))
+        if not matches:
+            size = f"{template.width}x{template.height}"
+            return Attempt(selector, False, f"the {size} image is larger than the search area", 0.0)
+        return self._choose(selector, matches, placement, needed)
 
     def _text(self, selector: Selector, frame: Frame, placement: Placement) -> Attempt:
-        match = find_text(frame, selector.text, placement.rect(selector.rect))
-        if match is None:
+        matches = find_text(frame, selector.text, placement.rect(selector.rect))
+        if not matches:
             return Attempt(selector, False, "no text in the search area", 0.0)
-        return self._from_match(selector, match, placement, "text match")
+        return self._choose(selector, matches, placement, self.confidence or selector.confidence or TEXT_CONFIDENCE)
 
-    def _from_match(self, selector: Selector, match, placement: Placement, noun: str) -> Attempt:
-        needed = self.confidence or selector.confidence or DEFAULT_CONFIDENCE
+    def _choose(self, selector: Selector, matches: list[Match], placement: Placement, needed: float) -> Attempt:
+        """Pick the match the index asks for, or the best one: the first when several are as good."""
+        best = max(match.score for match in matches)
+        good = [
+            match for match in matches if match.score >= (needed if selector.index else max(needed, best - _AS_GOOD))
+        ]
+        wanted = selector.index or 1
+        found = len(good) >= wanted
+        match = good[wanted - 1] if found else max(matches, key=lambda match: match.score)
         x, y, width, height = match.rect
         dx, dy = placement.length(selector.offset or (0, 0))
-        found = match.score >= needed
-        detail = f"{noun} {match.score:.2f} at ({x}, {y})"
-        if not found:
-            detail = f"best {detail}, needs {needed:.2f}"
+        detail = f"match {match.score:.2f} at ({x}, {y})"
+        if match.text and match.score < 1:
+            detail = f"text '{match.text}', {detail}"
+        if not good:
+            detail = f"{'closest' if match.text else 'best'} {detail}, needs {needed:.2f}"
+        elif not found:
+            detail = f"only {len(good)} matches, but index is {wanted}"
+        elif len(good) > 1:
+            detail += f", number {wanted} of {len(good)} that look the same"
         point = (x + width // 2 + dx, y + height // 2 + dy)
-        return Attempt(selector, found, detail, round(match.score, 3), point, match.rect)
+        return Attempt(selector, found, detail, round(match.score, 3), point, match.rect, None, len(good) or 1)
 
     def _load(self, path: str, placement: Placement) -> Image.Image:
         key = (path, round(placement.scale_x, 3), round(placement.scale_y, 3))

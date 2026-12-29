@@ -29,7 +29,7 @@ def annotate(frame: Frame, detections: list[Detection], regions: dict[str, Rect]
             label += " wrong color"
         canvas.box(rect, FOUND if detection.found else MISSING, label)
         if detection.found:
-            canvas.cross(best.point, FOUND)
+            canvas.dot(best.point, FOUND)
     return image
 
 
@@ -43,7 +43,7 @@ def thumbnail(frame: Frame, detection: Detection, size: tuple[int, int] = (320, 
     canvas = _Canvas(image)
     bounds = detection.best.bounds or _around(detection.point)
     canvas.box((bounds[0] - left, bounds[1] - top, *bounds[2:]), FOUND)
-    canvas.cross((x - left, y - top), FOUND)
+    canvas.dot((x - left, y - top), FOUND)
     return image
 
 
@@ -66,11 +66,9 @@ class _Canvas:
         if label:
             self._label(label, box, color)
 
-    def cross(self, point: Point, color: tuple) -> None:
+    def dot(self, point: Point, color: tuple) -> None:
         x, y = point
-        for width, fill in ((4, (255, 255, 255)), (2, color)):
-            self._draw.line((x - 7, y, x + 7, y), fill=fill, width=width)
-            self._draw.line((x, y - 7, x, y + 7), fill=fill, width=width)
+        self._draw.ellipse((x - 4, y - 4, x + 4, y + 4), fill=color, outline=(255, 255, 255), width=1)
 
     def _label(self, text: str, box: tuple, color: tuple) -> None:
         left, top, right, bottom = self._draw.textbbox((0, 0), text, font=self._font)

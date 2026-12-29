@@ -9,6 +9,7 @@ import sys
 import time
 from contextlib import contextmanager
 from importlib.util import find_spec
+from pathlib import Path
 
 import pytest
 
@@ -47,6 +48,7 @@ def mousecoords(display, tmp_path):
         assert result.returncode == code, result.stdout + result.stderr
         return result
 
+    run.env = display
     return run
 
 
@@ -121,7 +123,7 @@ def test_ctrl_c_ends_a_run_with_its_summary(display, game):
         time.sleep(2)
         process.send_signal(signal.SIGINT)
         output, _ = process.communicate(timeout=10)
-    assert process.returncode == 0
+    assert process.returncode == 130
     assert json.loads(output)["stop_reason"] == "interrupted"
 
 
@@ -152,3 +154,134 @@ def test_playing_a_recording_gives_the_same_recording(display, tmp_path):
     assert [event["type"] for event in first][:3] == ["mouse_click", "mouse_click", "key_press"]
     assert (first[0]["button"], first[1]["x"]) == ("right", 300)
     assert second == first
+
+
+@pytest.fixture
+def order_desk(display, tmp_path):
+    """Start the native widget program; gives a function that lists what reached it."""
+
+    @contextmanager
+    def launch(position="+200+150", *arguments):
+        log = tmp_path / "desk.log"
+        log.touch()
+        program = Path(__file__).with_name("order_desk.py")
+        process = subprocess.Popen([sys.executable, program, log, position, *arguments], env=display)
+        try:
+            deadline = time.monotonic() + 15
+            while "ready" not in log.read_text():
+                assert process.poll() is None and time.monotonic() < deadline
+                time.sleep(0.05)
+            time.sleep(0.2)
+            yield lambda: [line for line in log.read_text().splitlines() if line != "ready"]
+        finally:
+            process.terminate()
+            process.wait(10)
+            log.unlink()
+
+    return launch
+
+
+def write_profile(tmp_path, targets, extra=""):
+    path = tmp_path / "desk.yaml"
+    path.write_text(f"schema_version: 2\nname: desk\nruntime: {{poll_interval: 0.05{extra}}}\ntargets:\n{targets}")
+    return str(path)
+
+
+def click(mousecoords, x, y):
+    code = f"from mousecoords.inputs import LiveInput as L; d = L(False); d.click({x}, {y}); d.move(1200, 900)"
+    subprocess.run([sys.executable, "-c", code], env=mousecoords.env, check=True)
+    time.sleep(0.2)
+
+
+def test_disabled_button_is_left_alone_until_it_is_enabled(mousecoords, order_desk, tmp_path):
+    pytest.importorskip("cv2")
+    with order_desk() as reached:
+        for _ in range(3):
+            click(mousecoords, 280, 230)
+        mousecoords("capture", "-n", "save", "--region", "370,210,130,40")
+        assert reached() == ["add"] * 3
+    with order_desk() as reached:
+        profile = write_profile(tmp_path, "  - {name: Save, selectors: [{type: template, path: templates/save.png}]}\n")
+        assert "0 actions" in mousecoords("run", "-p", profile, "--duration", "0.5").stdout
+        for _ in range(3):
+            click(mousecoords, 280, 230)
+        assert "1 action" in mousecoords("run", "-p", profile, "--once").stdout
+        assert reached() == ["add"] * 3 + ["save"]
+
+
+def test_equal_buttons_are_counted_and_can_be_chosen(mousecoords, order_desk, tmp_path):
+    with order_desk("+201+151") as reached:
+        mousecoords("capture", "-n", "open", "--region", "321,331,80,30")
+        target = "  - {{name: Open, selectors: [{{type: template, path: templates/open.png{}}}]}}\n"
+        first = write_profile(tmp_path, target.format(""))
+        assert "number 1 of 3 that look the same" in mousecoords("profile", "inspect", first).stdout
+        assert "3 places look the same" in mousecoords("run", "-p", first, "--once").stdout
+        mousecoords("run", "-p", write_profile(tmp_path, target.format(", index: 3")), "--once")
+        assert reached() == ["open1", "open3"]
+
+
+def test_hover_does_not_stop_a_repeated_click(mousecoords, order_desk, tmp_path):
+    with order_desk() as reached:
+        move = "from mousecoords.inputs import LiveInput as L; L(False).move(240, 220)"
+        subprocess.run([sys.executable, "-c", move], env=mousecoords.env, check=True)
+        time.sleep(0.3)
+        read = mousecoords("coords", "--once", "--json")
+        assert json.loads(read.stdout) == {"x": 240, "y": 220, "rgb": [217, 217, 217]}
+        assert "Under the pointer it is rgb(236, 236, 236)" in read.stderr
+
+        color = "{type: color, point: [240, 220], rgb: [217, 217, 217]}"
+        target = f"  - {{name: Add, selectors: [{color}], action: {{cooldown: 0.2}}}}\n"
+        mousecoords("run", "-p", write_profile(tmp_path, target, ", park_pointer: true"), "--duration", "2")
+        assert len(reached()) >= 4
+
+
+def test_filling_in_a_field(mousecoords, order_desk, tmp_path, display):
+    display["ORDER_NAME"] = "Ada, 42!"
+    targets = """
+  - name: Field
+    selectors: [{type: color, point: [400, 285], rgb: [255, 255, 255], tolerance: 0}]
+    action: {type: type, text: "${ORDER_NAME}"}
+  - name: Confirm
+    selectors: [{type: color, point: [470, 285], rgb: [255, 255, 255], tolerance: 0}]
+    action: {type: press, keys: enter}
+states:
+  - {name: fill, watch: [Field], transitions: {Field: confirm}}
+  - {name: confirm, watch: [Confirm], transitions: {Confirm: done}}
+  - {name: done}
+"""
+    with order_desk() as reached:
+        mousecoords("run", "-p", write_profile(tmp_path, targets), "--duration", "10")
+        assert reached() == ["typed Ada, 42!"]
+
+
+def test_a_covered_window_is_not_clicked_through(mousecoords, order_desk, tmp_path):
+    path = Path(
+        write_profile(
+            tmp_path, "  - {name: Any, selectors: [{type: color, point: [85, 80], rgb: [0, 0, 0], tolerance: 255}]}\n"
+        )
+    )
+    path.write_text(
+        path.read_text().replace("runtime: {", "app: {window: {title: Order Desk}}\nruntime: {scale_mode: window, ")
+    )
+    with order_desk("+200+150", "covered") as reached:
+        output = mousecoords("run", "-p", str(path), "--duration", "0.5").stdout
+        assert "covered by the window 'Reminder'" in output
+        assert reached() == []
+
+
+def test_the_corner_stops_a_run_that_finds_nothing(mousecoords, tmp_path):
+    profile = write_profile(
+        tmp_path, "  - {name: None, selectors: [{type: color, point: [5, 5], rgb: [1, 2, 3], tolerance: 0}]}\n"
+    )
+    process = subprocess.Popen(
+        [sys.executable, "-m", "mousecoords", "run", "-p", profile, "--duration", "20", "--json"],
+        stdout=subprocess.PIPE,
+        text=True,
+        env=mousecoords.env,
+    )
+    time.sleep(1.5)
+    move = "from mousecoords.inputs import LiveInput as L; L(False).move({}, {})"
+    subprocess.run([sys.executable, "-c", move.format(0, 0)], env=mousecoords.env, check=True)
+    output, _ = process.communicate(timeout=5)
+    subprocess.run([sys.executable, "-c", move.format(600, 600)], env=mousecoords.env, check=True)
+    assert (process.returncode, json.loads(output)["stop_reason"]) == (1, "failsafe")

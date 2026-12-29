@@ -23,12 +23,13 @@ from .errors import ProfileError
 TEMPLATES, REFERENCE = "assets/templates", "assets/reference/screen.png"  # inside a pack
 
 DEFAULT_CONFIDENCE = 0.8
+TEXT_CONFIDENCE = 0.95
 DEFAULT_TOLERANCE = 3
 DEFAULT_POLL_INTERVAL = 0.5
 
 SELECTOR_TYPES = ("color", "template", "text")
 CLICK_ACTIONS = ("click", "double_click", "right_click", "middle_click")
-ACTION_TYPES = (*CLICK_ACTIONS, "move", "press", "none")
+ACTION_TYPES = (*CLICK_ACTIONS, "type", "press", "scroll", "move", "none")
 SCALE_MODES = ("none", "screen", "window")
 TITLE_MATCHES = ("exact", "contains", "regex")
 OCR_MODES = ("text", "number")
@@ -46,7 +47,8 @@ class Selector:
     text: str | None = None  # text: words to find with OCR
     confidence: float | None = None  # template and text: minimum score
     rect: tuple | None = None  # template and text: search only here (x, y, w, h)
-    offset: tuple | None = None  # click this far from the match centre
+    offset: tuple | None = None  # click this far from the match center
+    index: int | None = None  # which of several equal matches, from 1 at the top left
 
 
 @dataclass
@@ -56,6 +58,8 @@ class Action:
     type: str = "click"
     cooldown: float = 1.0
     keys: str | None = None  # press: "space", "ctrl+s"
+    text: str | None = None  # type: may contain ${VARIABLE}
+    amount: int | None = None  # scroll: steps, positive is up
 
 
 @dataclass
@@ -76,6 +80,8 @@ class State:
     watch: list[str] = field(default_factory=list)
     transitions: dict[str, str] = field(default_factory=dict)
     limits: dict[str, int] = field(default_factory=dict)
+    timeout: float | None = None  # seconds in this state before giving up
+    on_timeout: str | None = None  # go here instead of failing
 
     @property
     def final(self) -> bool:
@@ -115,6 +121,7 @@ class Profile:
     scale_mode: str = "none"
     poll_interval: float = DEFAULT_POLL_INTERVAL
     color_tolerance: int = DEFAULT_TOLERANCE
+    park_pointer: bool = False  # move the pointer off a target after acting on it
     reference: str | None = None  # screenshot the profile was written against
     path: Path | None = None
     ignored_keys: list[str] = field(default_factory=list)
@@ -183,9 +190,16 @@ def _tuple(value: Any) -> Any:
     return tuple(value) if isinstance(value, list) else value
 
 
+def _texts(data: dict, where: str, *keys: str) -> None:
+    for key in keys:
+        if data.get(key) is not None and not isinstance(data[key], str):
+            raise ProfileError(f"{where}.{key} must be text, got {_kind(data[key])}. Put it in quotes.")
+
+
 def _selector(raw: Any, where: str) -> Selector:
     data = _mapping(raw, where)
     _check_keys(data, where, tuple(Selector.__dataclass_fields__), required=("type",))
+    _texts(data, where, "type", "path", "text")
     if data["type"] == "anchor_template":  # earlier name for a template with an offset
         data["type"] = "template"
     return Selector(**{key: _tuple(value) for key, value in data.items()})
@@ -193,13 +207,22 @@ def _selector(raw: Any, where: str) -> Selector:
 
 def _state(raw: Any, where: str) -> State:
     data = _mapping(raw, where)
-    allowed = ("name", "watch", "transitions", "limits", "monitor_buttons", "max_actions")
+    allowed = ("name", "watch", "transitions", "limits", "timeout", "on_timeout", "monitor_buttons", "max_actions")
     _check_keys(data, where, allowed, required=("name",))
+    watch = _sequence(data.get("watch") or data.get("monitor_buttons"), f"{where}.watch")
+    transitions = _mapping(data.get("transitions"), f"{where}.transitions")
+    if any(isinstance(item, (list, dict)) for item in (*watch, *transitions.values(), data.get("on_timeout"))):
+        raise ProfileError(f"{where}: watch, transitions and on_timeout take names.")
     return State(
         name=str(data["name"]),
-        watch=_sequence(data.get("watch") or data.get("monitor_buttons"), f"{where}.watch"),
-        transitions=_mapping(data.get("transitions"), f"{where}.transitions"),
-        limits=_mapping(data.get("limits") or data.get("max_actions"), f"{where}.limits"),
+        watch=[str(name) for name in watch],
+        transitions={str(target): str(state) for target, state in transitions.items()},
+        limits={
+            str(target): count
+            for target, count in _mapping(data.get("limits") or data.get("max_actions"), f"{where}.limits").items()
+        },
+        timeout=data.get("timeout"),
+        on_timeout=None if data.get("on_timeout") is None else str(data["on_timeout"]),
     )
 
 
@@ -211,7 +234,8 @@ def _target(raw: Any, where: str) -> Target:
     data = _mapping(raw, where)
     _check_keys(data, where, ("name", "selectors", "action", "priority"), required=("name",))
     action = _mapping(data.get("action"), f"{where}.action")
-    _check_keys(action, f"{where}.action", ("type", "cooldown", "keys"))
+    _check_keys(action, f"{where}.action", tuple(Action.__dataclass_fields__))
+    _texts(action, f"{where}.action", "type", "keys", "text")
     selectors = _sequence(data.get("selectors"), f"{where}.selectors")
     return Target(
         name=str(data["name"]),
@@ -240,10 +264,12 @@ def _from_v2(data: dict) -> Profile:
     _check_keys(app, "app", ("window", "base_resolution"))
     window = _mapping(app.get("window"), "app.window")
     _check_keys(window, "app.window", ("title", "title_match"))
+    _texts(window, "app.window", "title", "title_match")
     runtime = _mapping(data.get("runtime"), "runtime")
-    _check_keys(runtime, "runtime", ("poll_interval", "color_tolerance", "scale_mode", "dry_run_safe"))
+    _check_keys(runtime, "runtime", ("poll_interval", "color_tolerance", "scale_mode", "park_pointer", "dry_run_safe"))
     assets = _mapping(data.get("assets"), "assets")
     _check_keys(assets, "assets", ("reference",))
+    _texts(assets, "assets", "reference")
     base = _tuple(app.get("base_resolution"))
     return Profile(
         name=str(data["name"]),
@@ -254,6 +280,7 @@ def _from_v2(data: dict) -> Profile:
         scale_mode=runtime.get("scale_mode", "screen" if base else "none"),
         poll_interval=runtime.get("poll_interval", DEFAULT_POLL_INTERVAL),
         color_tolerance=runtime.get("color_tolerance", DEFAULT_TOLERANCE),
+        park_pointer=runtime.get("park_pointer", False),
         targets=[_target(raw, f"targets[{i}]") for i, raw in enumerate(_sequence(data.get("targets"), "targets"))],
         regions=[_region(raw, f"regions[{i}]") for i, raw in enumerate(_sequence(data.get("regions"), "regions"))],
         states=_states(data),
@@ -390,8 +417,7 @@ def selector_to_data(selector: Selector) -> dict:
 
 def target_to_data(target: Target) -> dict:
     action = _Inline(type=target.action.type, cooldown=target.action.cooldown)
-    if target.action.keys:
-        action["keys"] = target.action.keys
+    action.update({key: value for key, value in vars(target.action).items() if value is not None})
     data = {
         "name": target.name,
         "selectors": [selector_to_data(selector) for selector in target.selectors],
@@ -418,6 +444,7 @@ def profile_to_data(profile: Profile) -> dict:
         "poll_interval": profile.poll_interval,
         "color_tolerance": profile.color_tolerance,
         "scale_mode": profile.scale_mode,
+        **({"park_pointer": True} if profile.park_pointer else {}),
     }
     data["targets"] = [target_to_data(target) for target in profile.targets]
     if profile.states:
@@ -427,6 +454,8 @@ def profile_to_data(profile: Profile) -> dict:
                 "watch": list(state.watch),
                 **({"transitions": dict(state.transitions)} if state.transitions else {}),
                 **({"limits": dict(state.limits)} if state.limits else {}),
+                **({"timeout": state.timeout} if state.timeout else {}),
+                **({"on_timeout": state.on_timeout} if state.on_timeout else {}),
             }
             for state in profile.states
         ]

@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from .config import Window
 from .errors import WindowError, WindowNotFound
 from .inputs import allow_missing_xauthority
-from .screen import Rect
+from .screen import Point, Rect, use_real_pixels
 
 
 @dataclass(frozen=True)
@@ -19,7 +19,8 @@ class WindowInfo:
 
 
 def list_windows() -> list[WindowInfo]:
-    """Visible windows with a title, topmost first where the platform tells."""
+    """Visible windows with a title, topmost first."""
+    use_real_pixels()
     try:
         if sys.platform == "win32":
             return _windows()
@@ -44,6 +45,28 @@ def find_window(wanted: Window, windows: list[WindowInfo] | None = None) -> Wind
     raise WindowNotFound(f"No window title {rule} '{wanted.title}'.")
 
 
+def title_at(point: Point) -> str | None:
+    """The title of the window that a click at a point would reach, if that can be told."""
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.windll.user32
+        user32.WindowFromPoint.argtypes, user32.WindowFromPoint.restype = [wintypes.POINT], wintypes.HWND
+        user32.GetAncestor.argtypes, user32.GetAncestor.restype = [wintypes.HWND, wintypes.UINT], wintypes.HWND
+        user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        window = user32.GetAncestor(user32.WindowFromPoint(wintypes.POINT(*point)), 2)  # GA_ROOT
+        title = ctypes.create_unicode_buffer(512)
+        user32.GetWindowTextW(window, title, 512)
+        return title.value or None
+    x, y = point
+    for window in list_windows():
+        left, top, width, height = window.rect
+        if left <= x < left + width and top <= y < top + height:
+            return window.title
+    return None
+
+
 def _windows() -> list[WindowInfo]:
     import pygetwindow
 
@@ -63,7 +86,7 @@ def _macos() -> list[WindowInfo]:
         # The window name needs the screen recording permission; the owner name does not.
         title = window.get("kCGWindowName") or window.get("kCGWindowOwnerName")
         bounds = window.get("kCGWindowBounds")
-        if title and bounds:
+        if title and bounds and window.get("kCGWindowLayer") == 0:  # not the menu bar or the Dock
             rect = tuple(int(bounds[key]) for key in ("X", "Y", "Width", "Height"))
             found.append(WindowInfo(str(title), rect))
     return found

@@ -17,7 +17,9 @@ from .config import (
     State,
     Target,
 )
-from .inputs import parse_keys
+from .errors import ProfileError
+from .inputs import parse_keys, resolve_text
+from .vision import load_template
 
 
 @dataclass
@@ -115,6 +117,15 @@ def validate_profile(profile: Profile) -> ValidationResult:
     return result
 
 
+def require_valid(profile: Profile) -> Profile:
+    """The same profile, or a ProfileError that lists what is wrong with it."""
+    result = validate_profile(profile)
+    if not result.ok:
+        details = "\n".join(f"  - {issue.message}" for issue in result.errors)
+        raise ProfileError(f"Profile '{profile.name}' is not valid:\n{details}")
+    return profile
+
+
 def _check_settings(result: ValidationResult, profile: Profile) -> None:
     base = profile.base_resolution
     if base is not None and not (_integers(base, 2) and min(base) > 0):
@@ -124,6 +135,8 @@ def _check_settings(result: ValidationResult, profile: Profile) -> None:
     if not _integers((profile.color_tolerance,), 1) or not 0 <= profile.color_tolerance <= 255:
         result.error("invalid_color_tolerance", "color_tolerance must be an integer between 0 and 255.")
 
+    if not isinstance(profile.park_pointer, bool):
+        result.error("invalid_park_pointer", "park_pointer must be true or false.")
     _choice(result, "invalid_scale_mode", "runtime.scale_mode", profile.scale_mode, SCALE_MODES)
     _choice(result, "invalid_title_match", "app.window.title_match", profile.window.title_match, TITLE_MATCHES)
     if profile.scale_mode == "screen" and base is None:
@@ -154,8 +167,16 @@ def _check_target(result: ValidationResult, profile: Profile, target: Target) ->
             parse_keys(action.keys)
         except ValueError as exc:
             result.error("invalid_keys", f"{label}: {exc}")
-    elif action.keys:
-        result.warn("ignored_key", f"{label}: action.keys only applies to action type 'press'.")
+    elif action.type == "type":
+        try:
+            resolve_text(action.text)
+        except ValueError as exc:
+            result.error("invalid_text", f"{label}: {exc}")
+    elif action.type == "scroll" and not (_integers((action.amount,), 1) and action.amount):
+        result.error("invalid_amount", f"{label}: action type 'scroll' needs an amount, for example -3 for down.")
+    for key, needed in (("keys", "press"), ("text", "type"), ("amount", "scroll")):
+        if getattr(action, key) is not None and action.type != needed:
+            result.warn("ignored_key", f"{label}: action.{key} only applies to action type '{needed}'.")
 
 
 def _check_selector(result: ValidationResult, profile: Profile, selector: Selector, where: str) -> None:
@@ -172,14 +193,21 @@ def _check_selector(result: ValidationResult, profile: Profile, selector: Select
     if selector.type == "template":
         if not selector.path:
             result.error("missing_template", f"{where}: a template selector needs a path.")
-        elif profile.resolve_asset(selector.path) is None:
+        elif (path := profile.resolve_asset(selector.path)) is None:
             result.error("missing_template", f"{where} references missing template '{selector.path}'.")
+        else:
+            try:
+                load_template(path)
+            except (OSError, ValueError) as exc:
+                result.error("unreadable_template", f"{where}: '{selector.path}' is not a readable image: {exc}.")
     if selector.type == "text" and not (isinstance(selector.text, str) and selector.text.strip()):
         result.error("missing_text", f"{where}: a text selector needs the text to look for.")
     if selector.confidence is not None and not _number(selector.confidence, 0.01, 1):
         result.error("invalid_confidence", f"{where}: confidence must be between 0.01 and 1.")
     if selector.rect is not None and not _rect(selector.rect):
         result.error("invalid_rect", f"{where}: rect must be [x, y, width, height] with a positive size.")
+    if selector.index is not None and not (_integers((selector.index,), 1) and selector.index > 0):
+        result.error("invalid_index", f"{where}: index must be 1 for the first match, 2 for the second and so on.")
     if selector.offset is not None and not _integers(selector.offset, 2):
         result.error("invalid_offset", f"{where}: offset must be two integers [dx, dy].")
 
@@ -199,6 +227,12 @@ def _check_state(result: ValidationResult, state: State, targets: set[str], stat
             )
         if destination not in states:
             result.error("unknown_transition_state", f"{label} transitions to missing state '{destination}'.")
+    if state.timeout is not None and not (_number(state.timeout, 0) and state.timeout):
+        result.error("invalid_timeout", f"{label}: timeout must be a positive number of seconds.")
+    if state.on_timeout is not None and state.on_timeout not in states:
+        result.error("unknown_transition_state", f"{label}: on_timeout goes to missing state '{state.on_timeout}'.")
+    if state.on_timeout is not None and state.timeout is None:
+        result.warn("ignored_key", f"{label}: on_timeout does nothing without a timeout.")
     for name, limit in state.limits.items():
         if name not in targets:
             result.error("unknown_max_action_button", f"{label} limits unknown target '{name}'.")

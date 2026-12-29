@@ -5,8 +5,10 @@ from __future__ import annotations
 import atexit
 import contextlib
 import os
+import re
 import sys
 import tempfile
+import time
 from collections.abc import Iterator
 from importlib import import_module
 from queue import Empty, Queue
@@ -89,6 +91,19 @@ def parse_keys(keys: str | None) -> list[str]:
     return names
 
 
+def resolve_text(text: str | None) -> str:
+    """Fill in ``${VARIABLE}``, so that a password need not be written in a profile."""
+    if not isinstance(text, str) or not text:
+        raise ValueError("action type 'type' needs text.")
+
+    def value(match) -> str:
+        if match[1] not in os.environ:
+            raise ValueError(f"the environment variable {match[1]} is not set.")
+        return os.environ[match[1]]
+
+    return re.sub(r"\$\{(\w+)\}", value, text)
+
+
 class Input(Protocol):
     """What the rest of the package needs from a mouse and keyboard."""
 
@@ -98,6 +113,10 @@ class Input(Protocol):
     def click(self, x: int, y: int, button: str = "left", clicks: int = 1) -> None: ...
     def scroll(self, x: int, y: int, dx: int, dy: int) -> None: ...
     def key(self, name: str, down: bool) -> None: ...
+    def write(self, text: str) -> None: ...
+
+    def check(self) -> None:
+        """Raise ``failsafe_error`` when the user has pushed the pointer into a corner."""
 
 
 def allow_missing_xauthority() -> None:
@@ -162,7 +181,12 @@ class LiveInput:
                 self._gui.mouseUp(x, y, button=button)
 
     def click(self, x: int, y: int, button: str = "left", clicks: int = 1) -> None:
-        self._gui.click(x, y, clicks=clicks, interval=0.05, button=button)
+        for count in range(clicks):
+            if count:
+                time.sleep(0.05)
+            self.button(x, y, button, True)
+            time.sleep(0.03)  # programs that poll the mouse miss a click without any length
+            self.button(x, y, button, False)
 
     def scroll(self, x: int, y: int, dx: int, dy: int) -> None:
         if dy:
@@ -178,6 +202,15 @@ class LiveInput:
         else:
             with self._always():
                 self._gui.keyUp(name)
+
+    def write(self, text: str) -> None:
+        for character in text:
+            if not self._gui.isValidKey(character):
+                raise ValueError(f"the character {character!r} cannot be typed on this platform")
+        self._gui.write(text, interval=0.01)
+
+    def check(self) -> None:
+        self._gui.failSafeCheck()
 
     @contextlib.contextmanager
     def _always(self) -> Iterator[None]:
@@ -195,6 +228,11 @@ def perform(action: Action, point: Point, device: Input) -> None:
         return
     if action.type == "move":
         device.move(*point)
+    elif action.type == "scroll":
+        device.scroll(*point, 0, action.amount)
+    elif action.type == "type":
+        device.click(*point)
+        device.write(resolve_text(action.text))
     elif action.type == "press":
         held = []
         try:
@@ -209,9 +247,30 @@ def perform(action: Action, point: Point, device: Input) -> None:
         device.click(*point, button=button, clicks=2 if action.type == "double_click" else 1)
 
 
+def resting_place(point: Point, size: tuple[int, int]) -> Point:
+    """The middle of the screen edge farthest from a point: away from targets, but not a corner."""
+    return (1 if point[0] > size[0] // 2 else size[0] - 2, size[1] // 2)
+
+
+@contextlib.contextmanager
+def pointer_away(device: Input, size: tuple[int, int]) -> Iterator[None]:
+    """Take the pointer off the program for a moment: buttons change color under it."""
+    point = device.position()
+    device.move(*resting_place(point, size))
+    time.sleep(0.2)
+    try:
+        yield
+    finally:
+        device.move(*point)
+
+
 # ----------------------------------------------------------------------
 # Keys from the user
 # ----------------------------------------------------------------------
+
+
+# Space is easy to find. Ctrl types nothing into the program under the pointer.
+PICK_KEYS = frozenset({"space", "ctrl", "ctrl_l", "ctrl_r"})
 
 
 @contextlib.contextmanager

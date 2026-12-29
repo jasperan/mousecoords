@@ -12,14 +12,17 @@ from typing import Any
 
 from .config import Profile, Target
 from .errors import ExpectedError, OcrUnavailable, WindowNotFound
-from .inputs import Input, perform
+from .inputs import Input, perform, resting_place
 from .locator import Detection, Locator, Placement, place
 from .screen import Frame, Screen
 from .state_machine import StateMachine
 from .vision import parse_number, read_text
+from .watcher import difference
+from .windows import title_at
 
 MAX_ACTIONS_KEPT = 10_000
 OCR_INTERVAL = 2.0
+SLOW_LOOK = 0.25  # seconds after which a frame is checked again before acting on it
 
 
 @dataclass
@@ -37,6 +40,7 @@ class ActionRecord:
     timestamp: float
     phase_before: str
     phase_after: str
+    keys: str | None = None
 
 
 @dataclass
@@ -44,7 +48,7 @@ class TargetStatus:
     """Where a target stands after a look at the screen."""
 
     name: str
-    status: str  # found, missing, cooldown, limit, waiting
+    status: str  # found, missing, covered, cooldown, limit, waiting
     count: int = 0
     detection: Detection | None = None
 
@@ -213,6 +217,7 @@ def run_session(
     once: bool = False,
     duration: float | None = None,
     ocr: bool = False,
+    state: str | None = None,
     stop: Event | None = None,
     observers: list[Observer] | None = None,
 ) -> RunResult:
@@ -223,11 +228,17 @@ def run_session(
     stop = stop or Event()
     notify = _Watchers(observers or [])
     result = RunResult(profile.name, command, dry_run, once, duration)
-    machine = StateMachine(profile)
+    machine = StateMachine(profile, state)
     locator = Locator(profile)
     reader = _RegionReader(profile, notify) if ocr else None
     deadline = time.monotonic() + duration if duration else None
     window_missing: str | None = None
+    noted: set[str] = set()
+
+    def note_once(message: str) -> None:
+        if message not in noted:
+            noted.add(message)
+            notify.noted("warning", message)
 
     def out_of_time() -> bool:
         return deadline is not None and time.monotonic() >= deadline
@@ -240,6 +251,8 @@ def run_session(
             machine.cool_down(target)
         else:
             perform(target.action, (x, y), device)
+            if profile.park_pointer and target.action.type != "none":
+                device.move(*resting_place((x, y), frame.size))
             left = machine.record(target)
         record = ActionRecord(
             button_name=target.name,
@@ -253,28 +266,43 @@ def run_session(
             timestamp=time.time(),
             phase_before=before,
             phase_after=machine.state,
+            keys=target.action.keys,
         )
         result.actions.append(record)
         result.counts = dict(machine.totals)
         result.transitions = machine.transitions
         notify.acted(record, detection, frame)
+        if detection.ambiguous:
+            note_once(
+                f"{target.name}: {detection.best.alike} places look the same. Using the first; set index or rect."
+            )
+        if dry_run and machine.current and target.name in machine.current.transitions:
+            following = machine.current.transitions[target.name]
+            note_once(f"{target.name} would lead to state {following}. Rehearse that with --state {following}.")
         if left is not None:
             notify.moved(before, machine.state, target.name)
         return left is not None
+
+    def look() -> tuple[Frame, Placement]:
+        frame = screen.grab()
+        return frame, place(profile, frame.size)
+
+    def still_there(detection: Detection, frame: Frame, placement: Placement) -> bool:
+        """Finding text takes a while. Check that the spot has not changed in the meantime."""
+        if time.monotonic() - frame.taken_at < SLOW_LOOK:
+            return True
+        now, placement_now = look()
+        x, y = detection.point
+        rect = frame.clip(detection.best.bounds or (x, y, 1, 1))
+        return placement_now == placement and difference(frame.crop(rect), now.crop(rect)) < 10
 
     def cycle() -> None:
         nonlocal window_missing
         result.cycle_count += 1
         watched, state = machine.watched, machine.state
         statuses = {target.name: TargetStatus(target.name, "waiting") for target in watched}
-        frame = screen.grab()
         try:
-            placement = place(profile, frame.size)
-        except WindowNotFound as exc:
-            if window_missing is None:
-                notify.noted("warning", f"{exc} Waiting for it.")
-            window_missing = str(exc)
-        else:
+            frame, placement = look()
             window_missing = None
             if reader:
                 reader.offer(frame, placement)
@@ -288,35 +316,71 @@ def run_session(
                 if status.status != "missing":
                     continue
                 if stale:  # the last action may have changed the screen
-                    frame, stale = screen.grab(), False
-                status.detection = locator.locate(target, frame, placement)
-                if status.detection.found:
-                    status.status = "found"
+                    (frame, placement), stale = look(), False
+                status.detection = detection = locator.locate(target, frame, placement)
+                if not detection.found or stop.is_set():
+                    continue
+                if not still_there(detection, frame, placement):
                     stale = True
-                    if act(target, status.detection, frame) or target.priority:
-                        break
+                    continue
+                if placement.window and (above := title_at(detection.point)) not in (None, placement.window.title):
+                    status.status = "covered"
+                    note_once(f"{target.name} is covered by the window '{above}'. Not clicking through it.")
+                    continue
+                status.status = "found"
+                stale = True
+                if act(target, detection, frame) or target.priority:
+                    break
+        except WindowNotFound as exc:
+            window_missing = str(exc)
+            note_once(f"{exc} Waiting for it.")
         for name, status in statuses.items():
             status.count = machine.totals[name]
         notify.looked(state, list(statuses.values()), result)
 
+    def rest() -> None:
+        """Wait for the next look, ready to be stopped by a signal or the corner."""
+        until = time.monotonic() + profile.poll_interval
+        if deadline is not None:
+            until = min(until, deadline)
+        while (remaining := until - time.monotonic()) > 0 and not stop.wait(min(remaining, 0.1)):
+            if device:
+                device.check()
+
+    def time_out() -> None:
+        """Leave a state that took too long."""
+        expired = machine.current
+        if expired.on_timeout is None:
+            raise ExpectedError(f"State '{expired.name}' timed out after {expired.timeout:g} seconds.")
+        machine.go(expired.on_timeout)
+        result.transitions = machine.transitions
+        notify.moved(expired.name, machine.state, "its timeout")
+
     notify.started(profile, result)
     try:
+        if device and profile.park_pointer:
+            device.move(*resting_place(device.position(), screen.grab().size))
         while not result.stop_reason:
+            if device:
+                device.check()
             if stop.is_set():
                 result.stop_reason = "interrupted"
             elif machine.finished:
                 result.stop_reason = "finished"
             elif out_of_time():
                 result.stop_reason = "duration"
+            elif machine.timed_out and not dry_run:
+                time_out()
             else:
                 cycle()
                 if once:
                     result.stop_reason = "once"
                 elif not machine.finished:
-                    remaining = deadline - time.monotonic() if deadline else profile.poll_interval
-                    stop.wait(max(0.0, min(profile.poll_interval, remaining)))
+                    rest()
         if window_missing:
             result.errors.append(window_missing)
+        elif result.stop_reason == "duration" and not dry_run and any(state.final for state in profile.states):
+            result.errors.append(f"Time ran out in state '{machine.state}', before a final state.")
     except KeyboardInterrupt:
         result.stop_reason = "interrupted"
     except Exception as exc:

@@ -60,6 +60,9 @@ mousecoords coords -p my_app --yaml       # SPACE reads the pixel under the mous
 mousecoords capture -p my_app -n save     # SPACE on two corners saves an image of a button
 ```
 
+CTRL does the same as SPACE and types nothing into your program. Both commands take the pointer away for a moment,
+so that you get the button as it looks when the mouse is not on it.
+
 ```yaml
 targets:
   - name: Save
@@ -84,7 +87,8 @@ desktop_demo: 2 of 3 targets found on the screen now
   missing  Reset    color     off by 157 (tolerance 8): rgb(51, 55, 63) at (420, 300), wanted rgb(70, 120, 220)
 ```
 
-**4. Rehearse, then run.** A dry run uses the same detection as a real one. The report has a picture of every action.
+**4. Rehearse, then run.** A dry run uses the same detection as a real one. It clicks nothing, so it stays in one state;
+start it in another with `--state`. The report has a picture of every action.
 
 ```bash
 mousecoords run -p my_app --dry-run --duration 30 --report rehearsal.html
@@ -93,15 +97,18 @@ mousecoords run -p my_app --report run.html
 
 <img src="docs/media/report.png" width="640" alt="An HTML report listing each click with a cropped screenshot, the time and the matched color">
 
-Ctrl+C stops a run. So does pushing the mouse into a corner of the screen.
+Ctrl+C stops a run. So does pushing the mouse into a corner of the screen. A run exits with 0 when it did its job, 1 when
+it failed or ran out of time before a final state, and 130 when you stopped it.
 
 ## What a profile can do
 
-- **Find** targets by pixel color, by image or by text, with fallbacks. Image matching also compares color, so a
-  grayed-out button does not count as the enabled one.
-- **Act** with a click, double, right or middle click, a key combination, or a move of the pointer.
-- **Follow states**: watch different targets at different times, limit how often each is used, and end when done.
-- **Fit other screens**: coordinates and images scale to the screen, or follow a window wherever it is.
+- **Find** targets by pixel color, by image or by text, with fallbacks. A disabled button does not count as the enabled
+  one, "Uninstall" does not count as "Install", and equal matches are pointed out so you can choose one.
+- **Act**: click, double, right or middle click, type text, press keys, scroll or move the pointer.
+- **Follow states**: watch different targets at different times, limit how often each is used, give up or take another
+  way after a timeout, and end when done.
+- **Fit other screens**: coordinates and images scale to the screen, or follow a window wherever it is. A run does not
+  click through another window that covers it.
 - **Read** numbers and text from regions of the screen.
 
 The [profile reference](docs/profiles.md) has every key. The profile of the demo game is a
@@ -141,11 +148,24 @@ A macro is JSON and can be edited, for example to [wait for a color](docs/macros
 
 Most commands take `--json` and set an exit code, so scripts and agents can use them. Every command has `--help`.
 
+From Python, for logic that does not fit in a profile:
+
+```python
+import mousecoords
+
+profile = mousecoords.load("my_app")
+seen = mousecoords.look(profile)  # or look(profile, "screenshot.png")
+if seen["Save"].found:
+    result = mousecoords.run(profile, duration=30)
+    print(result.stop_reason, result.counts)
+```
+
 ## Good to know
 
 - Debug bundles, reports and reference screenshots show what was on your screen. Look before you share them.
 - Many online games forbid automation. Check the rules of the program you automate.
 - Finding text is slower and less certain than finding an image. Give text selectors a `rect` to search in.
+- On Windows and macOS only the main monitor is seen.
 
 ## Development
 

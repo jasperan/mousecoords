@@ -36,6 +36,12 @@ class FakeInput:
     def scroll(self, x, y, dx, dy):
         self.calls.append(("scroll", x, y, dx, dy))
 
+    def check(self):
+        pass
+
+    def write(self, text):
+        self.calls.append(("write", text))
+
     def key(self, name, down):
         self.calls.append(("key", name, "down" if down else "up"))
 

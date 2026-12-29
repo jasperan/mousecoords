@@ -15,7 +15,14 @@ from threading import Thread
 
 from .runtime import Observer
 
-COLORS = {"found": "#16a34a", "missing": "#8b8f96", "cooldown": "#d97706", "limit": "#a21caf", "waiting": "#8b8f96"}
+COLORS = {
+    "found": "#16a34a",
+    "missing": "#8b8f96",
+    "covered": "#dc2626",
+    "cooldown": "#d97706",
+    "limit": "#a21caf",
+    "waiting": "#8b8f96",
+}
 _MARGIN, _THICKNESS, _HALF = 5, 3, 14
 
 

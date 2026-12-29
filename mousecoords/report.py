@@ -9,6 +9,7 @@ from html import escape
 from pathlib import Path
 
 from .annotate import thumbnail
+from .files import write_private
 from .runtime import Observer, RunResult
 from .terminal import STOP_REASONS, clean, describe_action, format_value
 
@@ -97,7 +98,7 @@ class Report(Observer):
                 '<h2>Targets</h2><table><tr><th>Target<th>Found by<th class="n">Lowest score<th class="n">Times</tr>'
             )
             for name, seen in self._found_by.items():
-                low = f"{seen['low']:.2f}" if seen["low"] is not None else "pixel color"
+                low = f"{seen['low']:.2f}" if seen["low"] is not None else "-"
                 parts.append(
                     f"<tr><td>{_text(name)}<td>{', '.join(seen['detectors'])}"
                     f'<td class="n">{low}<td class="n">{seen["count"]}</tr>'
@@ -122,10 +123,8 @@ class Report(Observer):
         )
 
     def save(self, path: str | Path) -> Path:
-        path = Path(path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(self.html(), encoding="utf-8")
-        return path
+        """Write the page, readable only by its owner: it shows what was on the screen."""
+        return write_private(path, self.html())
 
 
 def _text(value: object) -> str:

@@ -9,6 +9,8 @@ import textwrap
 
 import pytest
 
+linux = pytest.mark.skipif(not sys.platform.startswith("linux"), reason="needs Linux")
+
 
 def python(code, **environment):
     env = {key: value for key, value in os.environ.items() if key not in ("DISPLAY", "WAYLAND_DISPLAY")}
@@ -58,9 +60,8 @@ def test_a_base_install_can_play_the_game():
     assert "warning OCR needs pytesseract" in result.stdout
 
 
+@linux
 def test_doctor_without_a_display_reports_and_fails():
-    if not sys.platform.startswith("linux"):
-        return
     result = python("from mousecoords.cli import main; raise SystemExit(main(['doctor', '--json']))")
     report = json.loads(result.stdout)
     assert result.returncode == 1
@@ -81,9 +82,8 @@ def test_the_mouse_works_without_tkinter():
     assert set(json.loads(result.stdout)) == {"x", "y", "rgb"}
 
 
+@linux
 def test_an_unreachable_display_is_one_line():
-    if not sys.platform.startswith("linux"):
-        return
     code = "from mousecoords.cli import main; raise SystemExit(main(['coords', '--once', '--json']))"
     result = python(code, DISPLAY=":987")
     assert result.returncode == 1
