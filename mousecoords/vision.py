@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from difflib import SequenceMatcher
@@ -128,12 +130,21 @@ def _dark_strokes(image: Image.Image, scale: int) -> Image.Image:
 
 
 def _strokes(gray: Image.Image, scale: int) -> Image.Image:
-    opened = gray
-    for step in (ImageFilter.MinFilter(3), ImageFilter.MaxFilter(3)):
-        for _ in range(3):  # together 7 pixels wide: wider shapes survive and are subtracted
-            opened = opened.filter(step)
+    try:
+        import cv2
+        import numpy as np
+    except ImportError:
+        opened = gray
+        for step in (ImageFilter.MinFilter(3), ImageFilter.MaxFilter(3)):
+            for _ in range(3):  # together 7 pixels wide: wider shapes survive and are subtracted
+                opened = opened.filter(step)
+    else:
+        # Three 3x3 min filters followed by three max filters are a 7x7 opening. OpenCV
+        # does it in one pass; Pillow's filters walk every pixel for each of the six.
+        kernel = np.ones((7, 7), np.uint8)
+        opened = Image.fromarray(cv2.dilate(cv2.erode(np.asarray(gray), kernel), kernel))
     strokes = ImageOps.autocontrast(ImageOps.invert(ImageChops.subtract(gray, opened)), cutoff=(0.5, 0))
-    return strokes.resize((gray.width * scale, gray.height * scale), Image.Resampling.LANCZOS)
+    return strokes.resize((round(gray.width * scale), round(gray.height * scale)), Image.Resampling.LANCZOS)
 
 
 def read_text(image: Image.Image) -> str:
@@ -216,11 +227,23 @@ def _overlaps(first: Rect, second: Rect) -> bool:
     )
 
 
+_OCR_CACHE: OrderedDict[tuple, list] = OrderedDict()
+_OCR_CACHE_SIZE = 8
+
+
 def _read_lines(image: Image.Image) -> list[list[tuple[str, Rect]]]:
     """Every line of text in an image, as words and where they are.
 
-    Three passes at the same time, because each reads some text the others miss.
+    Three passes at the same time, because each reads some text the others miss. Results
+    are kept for the last few images, so polling a screen that has not changed does not
+    read it again.
     """
+    key = (image.size, hashlib.blake2b(image.tobytes(), digest_size=16).digest())
+    cached = _OCR_CACHE.get(key)
+    if cached is not None:
+        _OCR_CACHE.move_to_end(key)
+        return cached
+
     pytesseract = _tesseract()
     scale = 2 if image.height > 150 else 3
 
@@ -237,8 +260,11 @@ def _read_lines(image: Image.Image) -> list[list[tuple[str, Rect]]]:
             grouped: dict[tuple, list] = {}
             for index, word in enumerate(data["text"]):
                 if word.strip():
-                    key = (data["block_num"][index], data["par_num"][index], data["line_num"][index])
+                    line_key = (data["block_num"][index], data["par_num"][index], data["line_num"][index])
                     rect = tuple(data[side][index] // scale for side in ("left", "top", "width", "height"))
-                    grouped.setdefault(key, []).append((word, rect))
+                    grouped.setdefault(line_key, []).append((word, rect))
             lines += grouped.values()
+    _OCR_CACHE[key] = lines
+    if len(_OCR_CACHE) > _OCR_CACHE_SIZE:
+        _OCR_CACHE.popitem(last=False)
     return lines
