@@ -48,8 +48,8 @@ def match_template(frame: Frame, template: Image.Image, needed: float, rect: Rec
     opencv = _opencv()
     if opencv is None:
         return reading_order(_match_exact(frame, template, area))
-    x, y, width, height = area
-    places = opencv.match(frame.bgr[y : y + height, x : x + width], template, needed)
+    x, y = area[:2]
+    places = opencv.match(frame.bgr_region(area), template, needed)
     return reading_order([Match((x + left, y + top, *template.size), score) for left, top, score in places])
 
 

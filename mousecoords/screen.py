@@ -54,7 +54,18 @@ class Frame:
         """The frame as an OpenCV array, converted once."""
         import numpy as np
 
-        return np.asarray(self.image)[:, :, ::-1].copy()
+        # Pillow's raw encoder swaps the channels in C and copies the pixels once;
+        # NumPy's negative-stride copy would walk every pixel in slow loops.
+        data = self.image.tobytes("raw", "BGR")
+        return np.frombuffer(data, dtype=np.uint8).reshape(self.image.height, self.image.width, 3)
+
+    def bgr_region(self, rect: Rect):
+        """The BGR array of one rectangle, without converting the rest of the screen."""
+        import numpy as np
+
+        x, y, width, height = rect
+        data = self.image.crop((x, y, x + width, y + height)).tobytes("raw", "BGR")
+        return np.frombuffer(data, dtype=np.uint8).reshape(height, width, 3)
 
 
 class Screen(Protocol):
