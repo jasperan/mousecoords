@@ -59,6 +59,14 @@ class Frame:
         data = self.image.tobytes("raw", "BGR")
         return np.frombuffer(data, dtype=np.uint8).reshape(self.image.height, self.image.width, 3)
 
+    def bgr_region(self, rect: Rect):
+        """The BGR array of one rectangle, without converting the rest of the screen."""
+        import numpy as np
+
+        x, y, width, height = rect
+        data = self.image.crop((x, y, x + width, y + height)).tobytes("raw", "BGR")
+        return np.frombuffer(data, dtype=np.uint8).reshape(height, width, 3)
+
 
 class Screen(Protocol):
     def grab(self) -> Frame: ...
