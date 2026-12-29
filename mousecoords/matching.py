@@ -41,10 +41,28 @@ def match(region, template: Image.Image, needed: float) -> list[Place]:
 
 
 def _match_flat(region, pattern) -> Place:
-    """Correlation is undefined for a flat color (OpenCV calls it perfect everywhere): compare colors."""
-    squares = cv2.matchTemplate(region, pattern, cv2.TM_SQDIFF)
-    value, _, (left, top), _ = cv2.minMaxLoc(squares)
-    return left, top, max(0.0, 1 - 2 * (max(value, 0) / pattern.size) ** 0.5 / 255)
+    """Correlation is undefined for a flat color (OpenCV calls it perfect everywhere): compare colors.
+
+    A flat template needs no sliding correlation: the sum of squared differences over a
+    window is the sum of the per-pixel distances to the template color, which one lookup
+    table and one integral image give for the whole screen.
+    """
+    height, width = pattern.shape[:2]
+    blue, green, red = cv2.split(region)
+    tables = [
+        ((np.arange(256, dtype=np.float32) - float(channel)) ** 2).astype(np.float32) for channel in pattern[0, 0]
+    ]
+    squares = cv2.LUT(blue, tables[0]) + cv2.LUT(green, tables[1]) + cv2.LUT(red, tables[2])
+    integral = cv2.integral(squares, sdepth=cv2.CV_32F)
+    values = (
+        integral[height:, width:]
+        - integral[:-height, width:]
+        - integral[height:, :-width]
+        + integral[:-height, :-width]
+    )
+    row, column = np.unravel_index(int(np.argmin(values)), values.shape)
+    value = float(values[row, column])
+    return int(column), int(row), max(0.0, 1 - 2 * (max(value, 0) / pattern.size) ** 0.5 / 255)
 
 
 def _search(region, pattern, coarse_region, coarse_pattern, step: int, needed: float) -> list[Place] | None:
