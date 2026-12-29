@@ -201,6 +201,7 @@ def test_moving_the_window_keeps_the_profile_working(monkeypatch):
 
     desktop = DemoDesktop(position=(700, 500))
     monkeypatch.setattr("mousecoords.windows.list_windows", lambda: [WindowInfo("Demo", (700, 500, 420, 300))])
+    monkeypatch.setattr(runtime, "title_at", lambda point: "Demo")
     profile = find_profile("desktop_demo")
     profile.scale_mode, profile.window.title = "window", "Demo"
     for target in profile.targets:
@@ -215,20 +216,21 @@ def test_format_duration():
     assert [format_duration(s) for s in (5, 65, 3725)] == ["0m05s", "1m05s", "1h02m05s"]
 
 
+OFF = "off by 255 (tolerance 3): rgb(255, 0, 0) at (10, 10), wanted rgb(0, 0, 255)"
 FLOW = [{"name": "one", "watch": ["A"], "transitions": {"A": "end"}}, {"name": "end"}]
 
 
 def test_running_out_of_time_before_the_end_is_a_failure(red, device):
     profile = make_profile(color_target("A", rgb=(0, 0, 255)), states=FLOW)
     result = run_session(profile, red, device, duration=0.02)
-    assert result.errors == ["Time ran out in state 'one', before a final state."]
+    assert result.errors == ["Time ran out in state 'one', before a final state.\n  A: " + OFF]
     assert run_session(profile, red, None, dry_run=True, duration=0.02).ok
 
 
 def test_state_timeouts(red, device):
     missing = color_target("A", rgb=(0, 0, 255))
     stuck = make_profile(missing, states=[{**FLOW[0], "timeout": 0.02}, FLOW[1]])
-    assert run_session(stuck, red, device).errors == ["State 'one' timed out after 0.02 seconds."]
+    assert run_session(stuck, red, device).errors == ["State 'one' timed out after 0.02 seconds.\n  A: " + OFF]
 
     log = Log()
     way_out = make_profile(missing, states=[{**FLOW[0], "timeout": 0.02, "on_timeout": "end"}, FLOW[1]])

@@ -234,6 +234,7 @@ def run_session(
     deadline = time.monotonic() + duration if duration else None
     window_missing: str | None = None
     noted: set[str] = set()
+    last_seen: dict[str, str] = {}
 
     def note_once(message: str) -> None:
         if message not in noted:
@@ -318,6 +319,7 @@ def run_session(
                 if stale:  # the last action may have changed the screen
                     (frame, placement), stale = look(), False
                 status.detection = detection = locator.locate(target, frame, placement)
+                last_seen[target.name] = detection.best.detail
                 if not detection.found or stop.is_set():
                     continue
                 if not still_there(detection, frame, placement):
@@ -347,11 +349,16 @@ def run_session(
             if device:
                 device.check()
 
+    def last_look() -> str:
+        """What the current state was waiting for, for the message that it took too long."""
+        lines = [f"  {name}: {last_seen[name]}" for name in (t.name for t in machine.watched) if name in last_seen]
+        return "\n".join(["", *lines]) if lines else ""
+
     def time_out() -> None:
         """Leave a state that took too long."""
         expired = machine.current
         if expired.on_timeout is None:
-            raise ExpectedError(f"State '{expired.name}' timed out after {expired.timeout:g} seconds.")
+            raise ExpectedError(f"State '{expired.name}' timed out after {expired.timeout:g} seconds.{last_look()}")
         machine.go(expired.on_timeout)
         result.transitions = machine.transitions
         notify.moved(expired.name, machine.state, "its timeout")
@@ -380,7 +387,7 @@ def run_session(
         if window_missing:
             result.errors.append(window_missing)
         elif result.stop_reason == "duration" and not dry_run and any(state.final for state in profile.states):
-            result.errors.append(f"Time ran out in state '{machine.state}', before a final state.")
+            result.errors.append(f"Time ran out in state '{machine.state}', before a final state.{last_look()}")
     except KeyboardInterrupt:
         result.stop_reason = "interrupted"
     except Exception as exc:
