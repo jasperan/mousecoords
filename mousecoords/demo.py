@@ -1,9 +1,16 @@
-"""Deterministic demo target used for onboarding and end-to-end validation."""
+"""Demo Lab: a tiny game that the built-in ``desktop_demo`` profile can win.
+
+Harvest gives energy. Five energy light up Boost, which raises the yield. The third boost
+lights up Reset, and Reset ends the game. The buttons change colour when they become
+usable, so a run only succeeds when the automation really reads the screen.
+"""
 
 from __future__ import annotations
 
+import io
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -12,347 +19,278 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .config import ButtonConfig, Profile, StateConfig, save_profile
-from .studio import create_studio_project
+from PIL import Image, ImageDraw, ImageFont
 
-DEMO_PROFILE_NAME = "desktop_demo"
-DEMO_WINDOW_TITLE = "mousecoords Demo Lab"
-DEMO_WINDOW_WIDTH = 420
-DEMO_WINDOW_HEIGHT = 260
-DEMO_WINDOW_X = 120
-DEMO_WINDOW_Y = 120
-DEMO_BUTTONS = (
-    {"name": "Harvest", "x1": 40, "y1": 90, "x2": 140, "y2": 150, "color": (220, 70, 70)},
-    {"name": "Boost", "x1": 160, "y1": 90, "x2": 260, "y2": 150, "color": (70, 170, 70)},
-    {"name": "Reset", "x1": 280, "y1": 90, "x2": 380, "y2": 150, "color": (70, 120, 220)},
-)
+from .errors import GuiUnavailable
 
-
-def get_demo_profile_dir() -> Path:
-    """Return the bundled demo profile-pack directory."""
-    return Path(__file__).resolve().parent.parent / "profiles" / DEMO_PROFILE_NAME
-
-
-def get_demo_profile_path() -> Path:
-    """Return the canonical profile file for the bundled demo scenario."""
-    return get_demo_profile_dir() / "profile.yaml"
-
-
-def build_demo_profile(*, name: str = DEMO_PROFILE_NAME) -> Profile:
-    """Return a ready-to-run profile for the built-in demo target."""
-    buttons = [
-        ButtonConfig(
-            name=button["name"],
-            x=DEMO_WINDOW_X + ((button["x1"] + button["x2"]) // 2),
-            y=DEMO_WINDOW_Y + ((button["y1"] + button["y2"]) // 2),
-            color=button["color"],
-            cooldown=0.2,
-        )
-        for button in DEMO_BUTTONS
-    ]
-    states = [
-        StateConfig(
-            name="default",
-            monitor_buttons=[button["name"] for button in DEMO_BUTTONS],
-            transitions={},
-            max_actions={},
-        )
-    ]
-    return Profile(
-        name=name,
-        game=DEMO_WINDOW_TITLE,
-        resolution=(1280, 1024),
-        poll_interval=0.05,
-        color_tolerance=8,
-        buttons=buttons,
-        states=states,
-        ocr_regions={},
-    )
+WINDOW_TITLE = "mousecoords Demo Lab"
+WINDOW_SIZE = (420, 300)
+WINDOW_POSITION = (120, 120)
+BUTTONS = {
+    # name: (left, top, right, bottom), colour when usable
+    "Harvest": ((30, 150, 140, 220), "#dc4646"),
+    "Boost": ((155, 150, 265, 220), "#46aa46"),
+    "Reset": ((280, 150, 390, 220), "#4678dc"),
+}
+BOOST_COST, BOOSTS_TO_WIN = 5, 3
+_BACKGROUND, _PANEL, _FG, _SOFT = "#16181d", "#1f2229", "#f2f3f5", "#9aa0aa"
+_OFF, _OFF_INK = "#33373f", "#6b717c"
+_ICONS = {
+    "Harvest": [
+        (-3, -13),
+        (3, -13),
+        (3, -3),
+        (13, -3),
+        (13, 3),
+        (3, 3),
+        (3, 13),
+        (-3, 13),
+        (-3, 3),
+        (-13, 3),
+        (-13, -3),
+        (-3, -3),
+    ],
+    "Boost": [(4, -15), (-10, 3), (-1, 3), (-4, 15), (10, -4), (1, -4)],
+    "Reset": [(-12, 0), (0, -13), (0, -5), (12, -5), (12, 5), (0, 5), (0, 13)],
+}
 
 
-def read_demo_state(path: str | Path | None) -> dict[str, Any]:
-    """Read a previously-written demo state file."""
-    if path is None:
-        return {}
-    state_path = Path(path)
-    if not state_path.exists():
-        return {}
-    return json.loads(state_path.read_text())
+class Game:
+    """The rules, without a window."""
+
+    def __init__(self) -> None:
+        self.energy = 0
+        self.gain = 1
+        self.boosts = 0
+        self.finished = False
+        self.clicks = 0
+        self.last_button: str | None = None
+        self.counters = dict.fromkeys(BUTTONS, 0)
+
+    def usable(self, name: str) -> bool:
+        if self.finished:
+            return False
+        if name == "Boost":
+            return self.energy >= BOOST_COST and self.boosts < BOOSTS_TO_WIN
+        if name == "Reset":
+            return self.boosts >= BOOSTS_TO_WIN
+        return True
+
+    def click(self, name: str) -> bool:
+        """Press a button. Returns False when it was not usable."""
+        self.clicks += 1
+        self.last_button = name
+        if not self.usable(name):
+            return False
+        self.counters[name] += 1
+        if name == "Harvest":
+            self.energy += self.gain
+        elif name == "Boost":
+            self.energy -= BOOST_COST
+            self.gain += 1
+            self.boosts += 1
+        else:
+            self.finished = True
+        return True
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "title": WINDOW_TITLE,
+            "total_clicks": self.clicks,
+            "last_button": self.last_button,
+            "counters": dict(self.counters),
+            "energy": self.energy,
+            "boosts": self.boosts,
+            "finished": self.finished,
+        }
 
 
-def write_demo_state(path: str | Path | None, payload: dict[str, Any]):
-    """Persist demo state as JSON when a path is configured."""
-    if path is None:
-        return
-    state_path = Path(path)
-    state_path.parent.mkdir(parents=True, exist_ok=True)
-    state_path.write_text(json.dumps(payload, indent=2, sort_keys=True))
+def button_at(x: int, y: int) -> str | None:
+    """The button under a point of the window."""
+    for name, ((left, top, right, bottom), _) in BUTTONS.items():
+        if left <= x < right and top <= y < bottom:
+            return name
+    return None
 
 
-def create_demo_project(
-    output_dir: str | Path,
-    *,
-    name: str = DEMO_PROFILE_NAME,
-    force: bool = False,
-) -> Path:
-    """Create a scaffolded profile pack wired to the built-in demo target."""
-    project = create_studio_project(output_dir, name=name, force=force)
-    save_profile(build_demo_profile(name=name), str(project.profile_path))
-    return project.profile_path
+def render(game: Game, note: str = "") -> Image.Image:
+    """The window as an image. Pillow draws it, so it looks the same on every platform."""
+    scale = 3  # drawn large, then reduced for smooth edges
+    image = Image.new("RGB", (WINDOW_SIZE[0] * scale, WINDOW_SIZE[1] * scale), _BACKGROUND)
+    draw = ImageDraw.Draw(image)
+
+    def text(x, y, size, content, fill=_FG, anchor="lm", bold=False) -> None:
+        font = ImageFont.load_default(size * scale)
+        width = size * scale // 28 if bold else 0
+        draw.text((x * scale, y * scale), content, fill, font, anchor=anchor, stroke_width=width, stroke_fill=fill)
+
+    def box(edges, fill) -> None:
+        draw.rounded_rectangle([edge * scale for edge in edges], 6 * scale, fill)
+
+    text(30, 33, 18, "Demo Lab", bold=True)
+    text(390, 34, 13, f"boost {game.boosts} of {BOOSTS_TO_WIN}", _SOFT, "rm")
+    box((30, 58, 390, 130), _PANEL)
+    text(48, 78, 13, "energy", _SOFT)
+    text(48, 106, 30, str(game.energy), bold=True)
+    text(372, 106, 14, f"+{game.gain} per harvest", _SOFT, "rm")
+    for name, (edges, color) in BUTTONS.items():
+        usable = game.usable(name)
+        box(edges, color if usable else _OFF)
+        ink = "#ffffff" if usable else _OFF_INK
+        x, y = (edges[0] + edges[2]) // 2, edges[1] + 27
+        points = [((x + dx) * scale, (y + dy) * scale) for dx, dy in _ICONS[name]]
+        draw.polygon(points, ink)
+        text(x, edges[3] - 15, 14, name, ink, "mm")
+    if game.finished:
+        note = f"Finished in {game.clicks} clicks."
+    text(30, 262, 14, note or "Harvest energy, buy three boosts, then reset.", _SOFT)
+    return image.resize(WINDOW_SIZE, Image.Resampling.LANCZOS)
 
 
-def launch_demo_app(
+def launch(
     *,
     state_file: str | Path | None = None,
     ready_file: str | Path | None = None,
     duration: float | None = None,
-):
-    """Launch the deterministic demo target and block until it closes."""
-    import tkinter as tk
-
-    root = tk.Tk()
-    root.title(DEMO_WINDOW_TITLE)
-    root.geometry(f"{DEMO_WINDOW_WIDTH}x{DEMO_WINDOW_HEIGHT}+{DEMO_WINDOW_X}+{DEMO_WINDOW_Y}")
-    root.resizable(False, False)
-    root.configure(bg="#f5f5f5")
-    root.attributes("-topmost", True)
-    root.overrideredirect(True)
-
-    state: dict[str, Any] = {
-        "title": DEMO_WINDOW_TITLE,
-        "started_at": time.time(),
-        "total_clicks": 0,
-        "last_button": None,
-        "counters": {button["name"]: 0 for button in DEMO_BUTTONS},
-        "closed": False,
-    }
-
-    canvas = tk.Canvas(
-        root,
-        width=DEMO_WINDOW_WIDTH,
-        height=DEMO_WINDOW_HEIGHT,
-        highlightthickness=0,
-        bg="#f5f5f5",
-    )
-    canvas.pack(fill="both", expand=True)
-
-    canvas.create_text(
-        DEMO_WINDOW_WIDTH / 2,
-        28,
-        text=DEMO_WINDOW_TITLE,
-        fill="#202020",
-        font=("TkDefaultFont", 16, "bold"),
-    )
-    subtitle_item = canvas.create_text(
-        DEMO_WINDOW_WIDTH / 2,
-        52,
-        text="Click the color blocks manually or via mousecoords.",
-        fill="#404040",
-        font=("TkDefaultFont", 10),
-    )
-    footer_item = canvas.create_text(
-        DEMO_WINDOW_WIDTH / 2,
-        DEMO_WINDOW_HEIGHT - 18,
-        text="Total clicks: 0",
-        fill="#202020",
-        font=("TkDefaultFont", 10),
-    )
-
-    def flush_state(*, ready: bool = False, closed: bool = False):
-        root.update_idletasks()
-        state["ready"] = ready or state.get("ready", False)
-        state["closed"] = closed
-        state["updated_at"] = time.time()
-        write_demo_state(state_file, state)
-        if ready_file is not None and state["ready"]:
-            ready_path = Path(ready_file)
-            ready_path.parent.mkdir(parents=True, exist_ok=True)
-            ready_path.write_text("ready\n")
-
-    def on_click(name: str):
-        state["total_clicks"] += 1
-        state["last_button"] = name
-        state["counters"][name] += 1
-        canvas.itemconfigure(subtitle_item, text=f"Last click: {name}")
-        canvas.itemconfigure(
-            footer_item,
-            text=(
-                "Total clicks: "
-                f"{state['total_clicks']} | "
-                + ", ".join(f"{key}={value}" for key, value in state["counters"].items())
-            ),
-        )
-        flush_state()
-
-    for button in DEMO_BUTTONS:
-        tag = f"button:{button['name']}"
-        fill = "#%02x%02x%02x" % button["color"]
-        canvas.create_rectangle(
-            button["x1"],
-            button["y1"],
-            button["x2"],
-            button["y2"],
-            fill=fill,
-            outline="#202020",
-            width=2,
-            tags=(tag,),
-        )
-        canvas.create_text(
-            (button["x1"] + button["x2"]) / 2,
-            button["y2"] + 16,
-            text=button["name"],
-            fill="#202020",
-            font=("TkDefaultFont", 11, "bold"),
-        )
-        canvas.tag_bind(tag, "<Button-1>", lambda _event, name=button["name"]: on_click(name))
-
-    def close_app():
-        if state.get("closed"):
-            return
-        flush_state(closed=True)
-        root.destroy()
-
-    def on_signal(_signum, _frame):
-        root.after(0, close_app)
-
-    signal.signal(signal.SIGTERM, on_signal)
-    signal.signal(signal.SIGINT, on_signal)
-
-    root.after(200, lambda: flush_state(ready=True))
-    if duration is not None and duration > 0:
-        root.after(int(duration * 1000), close_app)
-
-    root.bind("<Escape>", lambda _event: close_app())
-    root.protocol("WM_DELETE_WINDOW", close_app)
+    position: tuple[int, int] = WINDOW_POSITION,
+) -> None:
+    """Open the game and block until it is closed (ESC, a signal or ``duration``)."""
     try:
-        root.mainloop()
-    finally:
-        if not state.get("closed"):
-            state["closed"] = True
-            state["updated_at"] = time.time()
-            write_demo_state(state_file, state)
+        import tkinter as tk
+
+        _use_real_pixels()
+        root = tk.Tk()
+    except Exception as exc:
+        raise GuiUnavailable(f"The demo needs a desktop session with tkinter: {exc}.") from exc
+
+    game = Game()
+    closed = False
+    root.title(WINDOW_TITLE)
+    root.geometry(f"{WINDOW_SIZE[0]}x{WINDOW_SIZE[1]}+{position[0]}+{position[1]}")
+    root.overrideredirect(True)  # a title bar would shift the buttons
+    root.attributes("-topmost", True)
+    view = tk.Label(root, bd=0, highlightthickness=0)
+    view.pack()
+
+    def show(note: str = "") -> None:
+        buffer = io.BytesIO()
+        render(game, note).save(buffer, "PNG", compress_level=1)
+        view.image = tk.PhotoImage(master=root, data=buffer.getvalue())  # Tk keeps no reference
+        view.configure(image=view.image)
+
+    def save() -> None:
+        if state_file is not None:
+            state = {**game.to_dict(), "ready": True, "closed": closed, "updated_at": time.time()}
+            _write_atomically(Path(state_file), json.dumps(state, indent=2))
+
+    def on_click(event) -> None:
+        name = button_at(event.x, event.y)
+        if name:
+            show("" if game.click(name) else f"{name} is not ready yet.")
+            save()
+
+    def close(*_args) -> None:
+        nonlocal closed
+        if not closed:
+            closed = True
+            save()
+            root.destroy()
+
+    def ready() -> None:
+        save()
+        if ready_file is not None:
+            _write_atomically(Path(ready_file), "ready\n")
+
+    def keep_signals_alive() -> None:
+        root.after(100, keep_signals_alive)  # Python handles signals between Tk callbacks
+
+    signal.signal(signal.SIGTERM, close)
+    signal.signal(signal.SIGINT, close)
+    view.bind("<Button-1>", on_click)
+    root.bind("<Escape>", close)
+    show()
+    keep_signals_alive()
+    root.after(200, ready)
+    if duration:
+        root.after(int(duration * 1000), close)
+    root.mainloop()
 
 
-def _wait_for_file(path: Path, timeout: float = 5.0) -> bool:
-    """Wait until a file exists or the timeout elapses."""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if path.exists():
-            return True
-        time.sleep(0.05)
-    return False
+def _use_real_pixels() -> None:
+    if sys.platform == "win32":
+        import ctypes
+
+        ctypes.windll.user32.SetProcessDPIAware()
 
 
-def run_demo_smoke(
-    *,
-    profile: str | None = None,
-    bundle_dir: str | None = None,
-    debug: bool = False,
-    startup_timeout: float = 5.0,
+def _write_atomically(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(path.name + ".partial")
+    partial.write_text(content, encoding="utf-8")
+    partial.replace(path)
+
+
+def smoke(
+    *, profile: str | None = None, bundle_dir: str | None = None, debug: bool = False, report: str | None = None
 ) -> dict[str, Any]:
-    """Launch the demo target and exercise the real CLI against it."""
-
-    with tempfile.TemporaryDirectory(prefix="mousecoords-demo-") as tmpdir:
-        workspace = Path(tmpdir)
-        state_file = workspace / "state.json"
-        ready_file = workspace / "ready.txt"
-        profile_target = profile or str(workspace / "demo-pack")
-
-        if profile is None:
-            create_demo_project(profile_target, name="demo_lab")
-
-        env = os.environ.copy()
+    """Open the game in one process, play it with the real CLI in another, compare both sides."""
+    profile = profile or "desktop_demo"
+    command = [sys.executable, "-m", "mousecoords"]
+    with tempfile.TemporaryDirectory(prefix="mousecoords-demo-") as directory:
+        state_file, ready_file = Path(directory, "state.json"), Path(directory, "ready")
         app = subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "mousecoords",
-                "demo",
-                "launch",
-                "--state-file",
-                str(state_file),
-                "--ready-file",
-                str(ready_file),
-                "--duration",
-                "8",
-            ],
-            stdout=subprocess.PIPE,
+            [*command, "demo", "launch", "--duration", "30", "--state-file", state_file, "--ready-file", ready_file],
+            stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
-            env=env,
         )
-
         try:
-            if not _wait_for_file(ready_file, timeout=startup_timeout):
-                stdout, stderr = app.communicate(timeout=2)
-                return {
-                    "success": False,
-                    "profile": profile_target,
-                    "error": "Demo app did not become ready.",
-                    "launch_stdout": stdout,
-                    "launch_stderr": stderr,
-                }
+            deadline = time.monotonic() + 10
+            while not ready_file.exists():
+                if app.poll() is not None or time.monotonic() > deadline:
+                    app.kill()
+                    reason = app.communicate()[1].strip()
+                    return {"success": False, "profile": profile, "error": f"The demo window did not open. {reason}"}
+                time.sleep(0.05)
 
-            run_cmd = [
-                sys.executable,
-                "-m",
-                "mousecoords",
-                "run",
-                "-p",
-                profile_target,
-                "--once",
-                "--json",
-            ]
-            if debug:
-                run_cmd.append("--debug")
-            if bundle_dir:
-                run_cmd.extend(["--bundle-dir", bundle_dir])
-
-            run_result = subprocess.run(
-                run_cmd,
-                capture_output=True,
-                text=True,
-                env=env,
-                check=False,
-            )
-
-            try:
-                automation = json.loads(run_result.stdout)
-            except json.JSONDecodeError as exc:
-                return {
-                    "success": False,
-                    "profile": profile_target,
-                    "error": f"Could not parse automation output: {exc}",
-                    "run_stdout": run_result.stdout,
-                    "run_stderr": run_result.stderr,
-                    "run_returncode": run_result.returncode,
-                }
-
-            if app.poll() is None:
-                app.send_signal(signal.SIGTERM)
-            try:
-                launch_stdout, launch_stderr = app.communicate(timeout=3)
-            except subprocess.TimeoutExpired:
-                app.kill()
-                launch_stdout, launch_stderr = app.communicate(timeout=3)
-
-            demo_state = read_demo_state(state_file)
-            success = (
-                run_result.returncode == 0
-                and automation.get("stats", {}).get("Total Clicks", 0) >= len(DEMO_BUTTONS)
-                and demo_state.get("total_clicks", 0) >= len(DEMO_BUTTONS)
-            )
-            return {
-                "success": success,
-                "profile": profile_target,
-                "automation": automation,
-                "demo_state": demo_state,
-                "run_returncode": run_result.returncode,
-                "run_stderr": run_result.stderr,
-                "launch_stdout": launch_stdout,
-                "launch_stderr": launch_stderr,
-            }
+            run = [*command, "run", "-p", profile, "--duration", "20", "--json"]
+            run += ["--debug"] if debug else []
+            run += ["--bundle-dir", bundle_dir] if bundle_dir else []
+            run += ["--report", report] if report else []
+            played = subprocess.run(run, capture_output=True, text=True, check=False)
         finally:
             if app.poll() is None:
-                app.kill()
+                app.terminate()
+            try:
                 app.communicate(timeout=3)
+            except subprocess.TimeoutExpired:
+                app.kill()
+                app.communicate()
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+
+    try:
+        automation = json.loads(played.stdout)
+    except json.JSONDecodeError:
+        error = (played.stderr or played.stdout).strip() or f"The run exited with code {played.returncode}."
+        return {"success": False, "profile": profile, "error": error, "demo_state": state}
+    sent = automation.get("stats", {}).get("Total Clicks", 0)
+    success = played.returncode == 0 and state["finished"] and sent == state["total_clicks"]
+    payload = {"success": success, "profile": profile, "automation": automation, "demo_state": state}
+    if not success:
+        payload["error"] = "; ".join(automation.get("errors", [])) or (
+            f"The run sent {sent} clicks, the game received {state['total_clicks']} and "
+            f"{'finished' if state['finished'] else 'did not finish'}."
+        )
+    return payload
+
+
+def needs_virtual_display() -> bool:
+    return sys.platform.startswith("linux") and not os.environ.get("DISPLAY")
+
+
+def under_virtual_display(arguments: list[str]) -> int:
+    """Run a mousecoords command under Xvfb and return its exit code."""
+    if shutil.which("xvfb-run") is None:
+        raise GuiUnavailable("DISPLAY is not set, and xvfb-run (package xvfb) is not installed to provide one.")
+    screen = "-screen 0 1280x1024x24"
+    return subprocess.call(["xvfb-run", "-a", "-s", screen, sys.executable, "-m", "mousecoords", *arguments])

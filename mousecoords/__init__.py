@@ -1,3 +1,3 @@
-"""mousecoords - GUI automation toolkit with computer vision, macro recording, and game automation."""
+"""Automate a desktop program by what is on the screen."""
 
-__version__ = "2.1.0"
+__version__ = "3.0.0"

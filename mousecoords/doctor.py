@@ -1,237 +1,131 @@
-"""System diagnostics for mousecoords dependencies and environment."""
+"""Is this machine ready? Each check names what is missing and how to get it."""
 
 from __future__ import annotations
 
 import os
 import shutil
 import sys
-from dataclasses import dataclass
-
-from .screen import capture_screen
+from dataclasses import asdict, dataclass
+from importlib.metadata import PackageNotFoundError, version
 
 
 @dataclass
-class CheckResult:
-    """Result of a single diagnostic check."""
+class Check:
     name: str
     passed: bool
     detail: str
     required: bool = True
 
 
-def _format_gui_error(exc: Exception) -> str:
-    """Normalize display-related import/runtime failures into readable output."""
-    message = str(exc)
-    if isinstance(exc, KeyError) and exc.args == ("DISPLAY",):
-        return "requires an active DISPLAY/GUI session"
-    gui_markers = (
-        "display",
-        "x server",
-        "failed to acquire x connection",
-        "display environment variable is set correctly",
-    )
-    if any(marker in message.lower() for marker in gui_markers):
-        return "requires an active DISPLAY/GUI session"
-    return message
+def _extra(name: str, package: str, extra: str, purpose: str) -> Check:
+    try:
+        return Check(name, True, version(package), required=False)
+    except PackageNotFoundError:
+        return Check(name, False, f"needed for {purpose}: install mousecoords[{extra}]", required=False)
 
 
-def check_display() -> CheckResult:
-    if sys.platform == "win32":
-        return CheckResult("display", True, "Windows (always available)")
-    if sys.platform == "darwin":
-        return CheckResult("display", True, "macOS (always available)")
-    display = os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+def check_display() -> Check:
+    if not sys.platform.startswith("linux"):
+        return Check("display", True, sys.platform)
+    display = os.environ.get("DISPLAY")
+    if os.environ.get("WAYLAND_DISPLAY"):
+        return Check(
+            "display",
+            False,
+            "Wayland blocks reading the screen and moving the mouse from other programs. Log in to an X11 session.",
+        )
     if display:
-        return CheckResult("display", True, f"DISPLAY={display}")
-    return CheckResult("display", False, "No DISPLAY or WAYLAND_DISPLAY set")
+        return Check("display", True, f"X11 {display}")
+    return Check("display", False, "DISPLAY is not set. Without a desktop, run under: xvfb-run -a mousecoords ...")
 
 
-def check_pyautogui() -> CheckResult:
+def check_input() -> Check:
+    from .errors import GuiUnavailable
+    from .inputs import load_pyautogui
+
     try:
-        import pyautogui
-        return CheckResult("pyautogui", True, f"v{pyautogui.__version__}")
-    except ImportError:
-        return CheckResult("pyautogui", False, "not installed")
-    except Exception as e:
-        return CheckResult("pyautogui", False, _format_gui_error(e))
+        gui = load_pyautogui()
+    except GuiUnavailable as exc:
+        return Check("mouse", False, str(exc.__cause__ or exc) if os.environ.get("DISPLAY") else "needs a display")
+    width, height = gui.size()
+    return Check("mouse", True, f"pyautogui {version('pyautogui')}, screen {width}x{height}")
 
 
-def check_screenshot() -> CheckResult:
+def check_capture() -> Check:
+    from .errors import CaptureError
+    from .screen import LiveScreen
+
     try:
-        capture_screen(region=(0, 0, 1, 1))
-        return CheckResult("screenshot", True, "capture working")
-    except Exception as e:
-        return CheckResult("screenshot", False, _format_gui_error(e))
+        width, height = LiveScreen().grab().size
+    except CaptureError as exc:
+        return Check("capture", False, str(exc))
+    return Check("capture", True, f"{width}x{height}")
 
 
-def check_opencv() -> CheckResult:
+def check_opencv() -> Check:
     try:
         import cv2
-        return CheckResult("opencv", True, f"v{cv2.__version__}", required=False)
     except ImportError:
-        return CheckResult("opencv", False,
-                           "not installed (pip install mousecoords[vision])",
-                           required=False)
+        return Check("opencv", False, "templates match only pixel for pixel: install mousecoords[vision]", False)
+    return Check("opencv", True, cv2.__version__, False)
 
 
-def check_tesseract() -> CheckResult:
-    try:
-        import pytesseract
-        binary = shutil.which("tesseract")
-        if binary:
-            version = pytesseract.get_tesseract_version()
-            return CheckResult("tesseract", True,
-                               f"v{version} ({binary})", required=False)
-        return CheckResult("tesseract", False,
-                           "pytesseract installed but binary not on PATH",
-                           required=False)
-    except ImportError:
-        return CheckResult("tesseract", False,
-                           "not installed (pip install mousecoords[ocr])",
-                           required=False)
-    except Exception as e:
-        return CheckResult("tesseract", False, str(e), required=False)
+def check_tesseract() -> Check:
+    check = _extra("ocr", "pytesseract", "ocr", "text on screen")
+    program = shutil.which("tesseract")
+    if check.passed and not program:
+        return Check("ocr", False, "pytesseract is installed but the tesseract program is not on PATH", False)
+    if check.passed:
+        check.detail = f"pytesseract {check.detail}, {program}"
+    return check
 
 
-def check_pynput() -> CheckResult:
-    try:
-        from pynput import mouse  # noqa: F401
-        return CheckResult("pynput", True, "installed", required=False)
-    except ImportError as e:
-        detail = _format_gui_error(e)
-        if detail == "requires an active DISPLAY/GUI session":
-            return CheckResult("pynput", False, detail, required=False)
-        return CheckResult("pynput", False,
-                           "not installed (pip install mousecoords[record])",
-                           required=False)
-    except Exception as e:
-        return CheckResult("pynput", False, _format_gui_error(e), required=False)
+def check_pynput() -> Check:
+    return _extra("pynput", "pynput", "record", "recording macros and global hotkeys")
 
 
-def check_keyboard() -> CheckResult:
-    try:
-        import keyboard  # noqa: F401
-        return CheckResult("keyboard", True, "installed")
-    except ImportError:
-        return CheckResult("keyboard", False, "not installed")
-
-
-def check_keyboard_perms() -> CheckResult:
-    """Check if keyboard module can actually read events (needs root on Linux)."""
-    if sys.platform != "linux":
-        return CheckResult("keyboard_perms", True, "non-Linux (no root needed)")
-    if os.geteuid() == 0:
-        return CheckResult("keyboard_perms", True, "running as root")
-    return CheckResult("keyboard_perms", False,
-                       "keyboard module needs root on Linux "
-                       "(run with sudo or use pynput alternative)")
-
-
-def check_tkinter() -> CheckResult:
+def check_tkinter() -> Check:
     try:
         import tkinter
-        return CheckResult("tkinter", True,
-                           f"Tcl/Tk {tkinter.TclVersion}", required=False)
     except ImportError:
-        return CheckResult("tkinter", False, "not available", required=False)
+        return Check("tkinter", False, "needed for --overlay and the demo: install python3-tk", False)
+    return Check("tkinter", True, f"Tk {tkinter.TkVersion}", False)
 
 
-def check_rich() -> CheckResult:
-    try:
-        import rich  # noqa: F401
-        from importlib.metadata import version
-        ver = version("rich")
-        return CheckResult("rich", True, f"v{ver}", required=False)
-    except ImportError:
-        return CheckResult("rich", False,
-                           "not installed (pip install mousecoords[tui])",
-                           required=False)
+def check_rich() -> Check:
+    return _extra("rich", "rich", "tui", "the live dashboard")
 
 
-ALL_CHECKS = [
+CHECKS = (
     check_display,
-    check_pyautogui,
-    check_screenshot,
+    check_input,
+    check_capture,
     check_opencv,
     check_tesseract,
     check_pynput,
-    check_keyboard,
-    check_keyboard_perms,
     check_tkinter,
     check_rich,
-]
+)
 
 
-def collect_diagnostics(checks=None) -> list[CheckResult]:
-    """Run all diagnostic checks and return results."""
-    checks = checks or ALL_CHECKS
+def collect_diagnostics(checks=CHECKS) -> list[Check]:
     results = []
-    for check_fn in checks:
+    for check in checks:
         try:
-            results.append(check_fn())
-        except Exception as e:
-            name = check_fn.__name__.replace("check_", "")
-            results.append(CheckResult(name, False, f"unexpected error: {e}"))
+            results.append(check())
+        except Exception as exc:  # a broken install should still produce a report
+            results.append(Check(check.__name__.removeprefix("check_"), False, f"{type(exc).__name__}: {exc}"))
     return results
 
 
-def print_diagnostics(results: list[CheckResult]):
-    """Print diagnostic results to stdout."""
-    print("mousecoords doctor -- System Diagnostics")
-    print("=" * 55)
-
-    for r in results:
-        marker = "+" if r.passed else "-"
-        tag = "PASS" if r.passed else "FAIL"
-        req = "" if r.required else " (optional)"
-        print(f"  [{marker}] {r.name:<18} {tag}  {r.detail}{req}")
-
-    passed = sum(1 for r in results if r.passed)
-    total = len(results)
-    required_fails = [r for r in results if not r.passed and r.required]
-
-    print("=" * 55)
-    print(f"  {passed}/{total} checks passed")
-
-    if required_fails:
-        print(f"\n  {len(required_fails)} required check(s) failed:")
-        for r in required_fails:
-            print(f"    - {r.name}: {r.detail}")
-
-    optional_fails = [r for r in results if not r.passed and not r.required]
-    if optional_fails:
-        print(f"\n  Install optional extras with: pip install mousecoords[all]")
-
-
-def diagnostics_to_dict(results: list[CheckResult]) -> dict:
-    """Serialize diagnostic results into a machine-readable payload."""
-    required_failures = [result for result in results if not result.passed and result.required]
-    optional_failures = [result for result in results if not result.passed and not result.required]
+def diagnostics_to_dict(results: list[Check]) -> dict:
+    required = [check for check in results if not check.passed and check.required]
+    optional = [check for check in results if not check.passed and not check.required]
     return {
-        "passed": sum(1 for result in results if result.passed),
+        "ok": not required,
+        "passed": sum(check.passed for check in results),
         "total": len(results),
-        "ok": not required_failures,
-        "checks": [
-            {
-                "name": result.name,
-                "passed": result.passed,
-                "detail": result.detail,
-                "required": result.required,
-            }
-            for result in results
-        ],
-        "required_failures": [
-            {
-                "name": result.name,
-                "detail": result.detail,
-            }
-            for result in required_failures
-        ],
-        "optional_failures": [
-            {
-                "name": result.name,
-                "detail": result.detail,
-            }
-            for result in optional_failures
-        ],
+        "checks": [asdict(check) for check in results],
+        "required_failures": [{"name": check.name, "detail": check.detail} for check in required],
+        "optional_failures": [{"name": check.name, "detail": check.detail} for check in optional],
     }

@@ -1,0 +1,47 @@
+schema_version: 2
+kind: game
+name: antimatter_dimensions
+game: Antimatter Dimensions
+app:
+  base_resolution: [3840, 2160]
+runtime:
+  poll_interval: 0.5
+  color_tolerance: 3
+  scale_mode: screen
+targets:
+  - name: Antimatter Galaxies
+    selectors:
+      - {type: color, point: [2076, 908], rgb: [103, 196, 90]}
+    action: {type: click, cooldown: 1.0}
+    priority: true
+  - name: Dimension Boost
+    selectors:
+      - {type: color, point: [860, 909], rgb: [103, 196, 90]}
+    action: {type: click, cooldown: 1.0}
+  - name: Big Crunch
+    selectors:
+      - {type: color, point: [1512, 111], rgb: [51, 127, 182]}
+    action: {type: click, cooldown: 1.0}
+  - name: Max Ticks
+    selectors:
+      - {type: color, point: [1546, 328], rgb: [103, 196, 90]}
+    action: {type: click, cooldown: 1.5}
+states:
+  - name: farming
+    watch: [Antimatter Galaxies, Dimension Boost, Big Crunch, Max Ticks]
+    transitions:
+      Big Crunch: crunching
+    limits:
+      Antimatter Galaxies: 1
+      Dimension Boost: 22
+  - name: crunching
+    watch: [Big Crunch]
+    transitions:
+      Big Crunch: farming
+regions:
+  - name: antimatter_count
+    rect: [700, 50, 400, 40]
+    ocr: {mode: number}
+  - name: dimension_multiplier
+    rect: [500, 200, 200, 30]
+    ocr: {mode: number}

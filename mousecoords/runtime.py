@@ -1,300 +1,330 @@
-"""Reusable automation runtime for `run` and `automate` commands."""
+"""The automation loop: look, act on what is found, look again."""
 
 from __future__ import annotations
 
-import contextlib
 import time
-from dataclasses import dataclass, field
-from threading import Event as ThreadEvent, Thread
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import asdict, dataclass, field
+from threading import Event
 from typing import Any
 
+from .config import Profile, Target
+from .errors import ExpectedError, OcrUnavailable, WindowNotFound
+from .inputs import Input, perform
+from .locator import Detection, Locator, Placement, place
+from .screen import Frame, Screen
 from .state_machine import StateMachine
-from .tui import Dashboard, HAS_RICH
+from .vision import parse_number, read_text
 
-
-def _phase_name(phase: object) -> str:
-    value = getattr(phase, "value", None)
-    return str(value if value is not None else phase)
+MAX_ACTIONS_KEPT = 10_000
+OCR_INTERVAL = 2.0
 
 
 @dataclass
 class ActionRecord:
-    """Single detected or executed action during a run."""
+    """One target that was found, and acted on unless this is a dry run."""
 
     button_name: str
+    action: str
     x: int
     y: int
     detector: str
+    score: float | None
     detected: bool
     executed: bool
     timestamp: float
     phase_before: str
     phase_after: str
 
-    def __getitem__(self, key: str) -> Any:
-        return getattr(self, key)
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "button_name": self.button_name,
-            "x": self.x,
-            "y": self.y,
-            "detector": self.detector,
-            "detected": self.detected,
-            "executed": self.executed,
-            "timestamp": self.timestamp,
-            "phase_before": self.phase_before,
-            "phase_after": self.phase_after,
-        }
+@dataclass
+class TargetStatus:
+    """Where a target stands after a look at the screen."""
+
+    name: str
+    status: str  # found, missing, cooldown, limit, waiting
+    count: int = 0
+    detection: Detection | None = None
 
 
 @dataclass
 class RunResult:
-    """Structured summary returned after an automation session."""
+    """What happened during a run."""
 
-    command: str
-    mode: str
     profile: str
-    dry_run: bool
-    once: bool
-    duration_limit: float | None
+    command: str = "run"
+    dry_run: bool = False
+    once: bool = False
+    duration_limit: float | None = None
     started_at: float = field(default_factory=time.time)
     ended_at: float = 0.0
     cycle_count: int = 0
     final_phase: str = ""
-    actions: list[ActionRecord] = field(default_factory=list)
+    stop_reason: str = ""  # once, duration, finished, interrupted, failsafe, error
+    actions: deque[ActionRecord] = field(default_factory=lambda: deque(maxlen=MAX_ACTIONS_KEPT))
     errors: list[str] = field(default_factory=list)
-    ocr: dict[str, float] = field(default_factory=dict)
-    stats: dict[str, Any] = field(default_factory=dict)
+    ocr: dict[str, Any] = field(default_factory=dict)
+    counts: dict[str, int] = field(default_factory=dict)
+    transitions: int = 0
 
     @property
-    def iterations(self) -> int:
-        """Backward-compatible alias for older debug/test code."""
-        return self.cycle_count
+    def ok(self) -> bool:
+        return not self.errors
 
-    def finish(self, phase: object, stats: dict[str, Any], ocr: dict[str, float]):
-        self.ended_at = time.time()
-        self.final_phase = _phase_name(phase)
-        self.stats = stats
-        self.ocr = dict(ocr)
+    @property
+    def total(self) -> int:
+        return sum(self.counts.values())
+
+    @property
+    def elapsed(self) -> float:
+        return (self.ended_at or time.time()) - self.started_at
+
+    @property
+    def stats(self) -> dict[str, Any]:
+        return {
+            **self.counts,
+            "Total Clicks": self.total,
+            "Transitions": self.transitions,
+            "Session": format_duration(self.elapsed),
+        }
 
     def to_dict(self) -> dict[str, Any]:
-        elapsed = round(self.ended_at - self.started_at, 3) if self.ended_at else 0.0
         return {
+            "ok": self.ok,
+            "stop_reason": self.stop_reason,
             "command": self.command,
-            "mode": self.mode,
+            "mode": "Dry Run" if self.dry_run else "Automation Run",
             "profile": self.profile,
             "dry_run": self.dry_run,
             "once": self.once,
             "duration_limit": self.duration_limit,
             "started_at": self.started_at,
             "ended_at": self.ended_at,
-            "elapsed_seconds": elapsed,
+            "elapsed_seconds": round(self.elapsed, 3),
             "cycle_count": self.cycle_count,
-            "iterations": self.iterations,
+            "iterations": self.cycle_count,
             "final_phase": self.final_phase,
-            "actions": [action.to_dict() for action in self.actions],
+            "actions": [asdict(action) for action in self.actions],
             "errors": list(self.errors),
             "ocr": dict(self.ocr),
-            "stats": dict(self.stats),
+            "stats": self.stats,
         }
 
 
-def run_automation_session(
+def format_duration(seconds: float) -> str:
+    minutes, secs = divmod(int(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}h{minutes:02d}m{secs:02d}s" if hours else f"{minutes}m{secs:02d}s"
+
+
+class Observer:
+    """Follows a run. The dashboard, plain output, overlay and report are observers."""
+
+    def started(self, profile: Profile, result: RunResult) -> None: ...
+    def looked(self, state: str, statuses: list[TargetStatus], result: RunResult) -> None: ...
+    def acted(self, record: ActionRecord, detection: Detection, frame: Frame) -> None: ...
+    def moved(self, before: str, after: str, trigger: str) -> None: ...
+    def noted(self, level: str, message: str) -> None: ...
+    def finished(self, result: RunResult) -> None: ...
+
+
+class _Watchers(Observer):
+    """Sends every event to several observers."""
+
+    def __init__(self, observers: list[Observer]):
+        for event in ("started", "looked", "acted", "moved", "noted", "finished"):
+            setattr(self, event, self._fan_out([getattr(observer, event) for observer in observers]))
+
+    @staticmethod
+    def _fan_out(calls):
+        def send(*args) -> None:
+            for call in calls:
+                call(*args)
+
+        return send
+
+
+class _RegionReader:
+    """Reads OCR regions in the background: Tesseract is far slower than a look."""
+
+    def __init__(self, profile: Profile, notify: Observer):
+        self._regions = profile.regions
+        self._notify = notify
+        self._pool = ThreadPoolExecutor(1, thread_name_prefix="ocr")
+        self._pending: Future | None = None
+        self._due = 0.0
+        self.values: dict[str, Any] = {}
+
+    def offer(self, frame: Frame, placement: Placement) -> None:
+        self._collect()
+        if self._regions and self._pending is None and time.monotonic() >= self._due:
+            self._due = time.monotonic() + OCR_INTERVAL
+            self._pending = self._pool.submit(read_regions, self._regions, frame, placement)
+
+    def close(self) -> None:
+        self._pool.shutdown(wait=True)
+        self._collect()
+
+    def _collect(self) -> None:
+        if self._pending is None or not self._pending.done():
+            return
+        try:
+            self.values.update(
+                {name: value["value"] for name, value in self._pending.result().items() if value["value"] is not None}
+            )
+        except OcrUnavailable as exc:
+            self._notify.noted("warning", str(exc))
+            self._regions = []
+        self._pending = None
+
+
+def read_regions(regions, frame: Frame, placement: Placement) -> dict[str, dict]:
+    """OCR each region: its text, the first number in it, and the value its mode asks for."""
+    values = {}
+    for region in regions:
+        rect = frame.clip(placement.rect(region.rect))
+        text = read_text(frame.crop(rect)) if rect[2] and rect[3] else ""
+        number = parse_number(text)
+        values[region.name] = {
+            "region": list(rect),
+            "text": text,
+            "number": number,
+            "value": number if region.mode == "number" else text,
+        }
+    return values
+
+
+def run_session(
+    profile: Profile,
+    screen: Screen,
+    device: Input | None,
     *,
-    profile,
-    vision,
-    pyautogui,
-    shutdown_event: ThreadEvent,
-    mode: str,
-    command: str | None = None,
-    overlay_enabled: bool = False,
-    ocr_enabled: bool = False,
-    simple: bool = False,
+    command: str = "run",
     dry_run: bool = False,
     once: bool = False,
     duration: float | None = None,
-    render_output: bool = True,
+    ocr: bool = False,
+    stop: Event | None = None,
+    observers: list[Observer] | None = None,
 ) -> RunResult:
-    """Run the main automation loop and return a structured summary."""
+    """Run a profile until it finishes, times out, fails or is stopped.
 
-    if command is None:
-        command = "run" if mode == "Automation Run" else "automate"
+    ``device`` may be None for a dry run. Errors end up in the result, not in an exception.
+    """
+    stop = stop or Event()
+    notify = _Watchers(observers or [])
+    result = RunResult(profile.name, command, dry_run, once, duration)
+    machine = StateMachine(profile)
+    locator = Locator(profile)
+    reader = _RegionReader(profile, notify) if ocr else None
+    deadline = time.monotonic() + duration if duration else None
+    window_missing: str | None = None
 
-    summary = RunResult(
-        command=command,
-        mode=mode,
-        profile=profile.name,
-        dry_run=dry_run,
-        once=once,
-        duration_limit=duration,
-    )
-    state_machine = StateMachine(profile)
-    dashboard = None
-    overlay = None
-    ocr_data: dict[str, float] = {}
+    def out_of_time() -> bool:
+        return deadline is not None and time.monotonic() >= deadline
 
-    # kind -> (dashboard method name, plain-output prefix)
-    emit_kinds = {
-        "action": ("log_action", "[ACTION]"),
-        "error": ("log_error", "[ERROR]"),
-        "warning": ("log_warning", "[WARN]"),
-        "state": ("log_state", "[STATE]"),
-        "info": ("log_info", ""),
-    }
+    def act(target: Target, detection: Detection, frame: Frame) -> bool:
+        """Act on a found target. Returns True when the state changed."""
+        before, left = machine.state, None
+        x, y = detection.point
+        if dry_run:
+            machine.cool_down(target)
+        else:
+            perform(target.action, (x, y), device)
+            left = machine.record(target)
+        record = ActionRecord(
+            button_name=target.name,
+            action=target.action.type,
+            x=x,
+            y=y,
+            detector=detection.best.selector.type,
+            score=detection.best.score,
+            detected=True,
+            executed=not dry_run,
+            timestamp=time.time(),
+            phase_before=before,
+            phase_after=machine.state,
+        )
+        result.actions.append(record)
+        result.counts = dict(machine.totals)
+        result.transitions = machine.transitions
+        notify.acted(record, detection, frame)
+        if left is not None:
+            notify.moved(before, machine.state, target.name)
+        return left is not None
 
-    def emit(message: str, *, kind: str = "info"):
-        if not render_output:
-            return
-
-        method_name, prefix = emit_kinds.get(kind, emit_kinds["info"])
-        if dashboard:
-            getattr(dashboard, method_name)(message)
-            return
-
-        print(f"{prefix} {message}".strip())
-
-    if render_output and HAS_RICH and not simple:
-        dashboard = Dashboard(title=f"mousecoords -- {profile.game or profile.name}")
-        dashboard.set_mode(mode)
-
-    def on_transition(old, new, trigger):
-        emit(f"{old} -> {new} (triggered by {trigger})", kind="state")
-
-    state_machine.on_transition(on_transition)
-
-    if overlay_enabled:
+    def cycle() -> None:
+        nonlocal window_missing
+        result.cycle_count += 1
+        watched, state = machine.watched, machine.state
+        statuses = {target.name: TargetStatus(target.name, "waiting") for target in watched}
+        frame = screen.grab()
         try:
-            from .overlay import Overlay
+            placement = place(profile, frame.size)
+        except WindowNotFound as exc:
+            if window_missing is None:
+                notify.noted("warning", f"{exc} Waiting for it.")
+            window_missing = str(exc)
+        else:
+            window_missing = None
+            if reader:
+                reader.offer(frame, placement)
+                result.ocr = dict(reader.values)
+            stale = False
+            for target in watched:
+                if stop.is_set() or out_of_time():
+                    break
+                status = statuses[target.name]
+                status.status = machine.blocked(target) or "missing"
+                if status.status != "missing":
+                    continue
+                if stale:  # the last action may have changed the screen
+                    frame, stale = screen.grab(), False
+                status.detection = locator.locate(target, frame, placement)
+                if status.detection.found:
+                    status.status = "found"
+                    stale = True
+                    if act(target, status.detection, frame) or target.priority:
+                        break
+        for name, status in statuses.items():
+            status.count = machine.totals[name]
+        notify.looked(state, list(statuses.values()), result)
 
-            overlay = Overlay()
-            overlay.start()
-            for button in profile.buttons:
-                overlay.add_marker(button.name, button.x, button.y)
-        except Exception as exc:
-            emit(f"Overlay unavailable: {exc}", kind="warning")
-
-    if ocr_enabled and profile.ocr_regions:
-        def ocr_loop():
-            while not shutdown_event.is_set():
-                for name, region in profile.ocr_regions.items():
-                    value = vision.read_number(region)
-                    if value is not None:
-                        ocr_data[name] = value
-                shutdown_event.wait(2)
-
-        Thread(target=ocr_loop, daemon=True).start()
-
-    deadline = time.time() + duration if duration and duration > 0 else None
-
+    notify.started(profile, result)
     try:
-        if render_output:
-            emit(f"Profile: {profile.name}")
-            emit(f"Monitoring {len(profile.buttons)} buttons")
-            if pyautogui.FAILSAFE:
-                emit("Failsafe ON (move mouse to top-left corner to emergency stop)")
-            emit("Press Ctrl+C to stop")
-            if not dashboard:
-                print("-" * 45)
-
-        def update_dashboard_stats():
-            if not dashboard:
-                return
-            stats = state_machine.stats.to_dict()
-            if ocr_data:
-                for key, value in ocr_data.items():
-                    stats[f"OCR:{key}"] = f"{value:,.0f}"
-            dashboard.update_stats(stats)
-            dashboard.set_state(_phase_name(state_machine.phase).upper())
-
-        def run_cycle():
-            summary.cycle_count += 1
-            buttons = state_machine.monitored_buttons
-
-            for button in buttons:
-                if shutdown_event.is_set():
-                    break
-                if deadline and time.time() >= deadline:
-                    break
-
-                if not state_machine.can_click(button.name):
-                    if dashboard:
-                        status = (
-                            "cooldown"
-                            if state_machine.is_on_cooldown(button.name)
-                            else "disabled"
-                        )
-                        dashboard.set_button_status(button.name, status)
-                    continue
-
-                detected = False
-                detector = "color"
-                click_x, click_y = button.x, button.y
-
-                if button.template:
-                    detector = "template"
-                    center = vision.find_button_by_template(button.template)
-                    if center:
-                        detected = True
-                        click_x, click_y = center
-                else:
-                    detected = vision.find_button_by_color(button.x, button.y, button.color)
-
-                if not detected:
-                    if dashboard:
-                        dashboard.set_button_status(button.name, "ready")
-                    continue
-
-                phase_before = _phase_name(state_machine.phase)
-                if dashboard:
-                    dashboard.set_button_status(button.name, "active")
-
-                if dry_run:
-                    emit(f"Would click {button.name}", kind="action")
-                else:
-                    pyautogui.click(click_x, click_y)
-                    state_machine.record_action(button.name)
-                    emit(f"Clicked {button.name}", kind="action")
-
-                summary.actions.append(
-                    ActionRecord(
-                        button_name=button.name,
-                        x=click_x,
-                        y=click_y,
-                        detector=detector,
-                        detected=True,
-                        executed=not dry_run,
-                        timestamp=time.time(),
-                        phase_before=phase_before,
-                        phase_after=_phase_name(state_machine.phase),
-                    )
-                )
-
-                if button.priority:
-                    break
-
-            update_dashboard_stats()
-
-        live = dashboard.start() if dashboard else contextlib.nullcontext()
-        with live:
-            while not shutdown_event.is_set():
-                if deadline and time.time() >= deadline:
-                    break
-                run_cycle()
+        while not result.stop_reason:
+            if stop.is_set():
+                result.stop_reason = "interrupted"
+            elif machine.finished:
+                result.stop_reason = "finished"
+            elif out_of_time():
+                result.stop_reason = "duration"
+            else:
+                cycle()
                 if once:
-                    break
-                time.sleep(profile.poll_interval)
-        if dashboard:
-            dashboard.stop()
-
+                    result.stop_reason = "once"
+                elif not machine.finished:
+                    remaining = deadline - time.monotonic() if deadline else profile.poll_interval
+                    stop.wait(max(0.0, min(profile.poll_interval, remaining)))
+        if window_missing:
+            result.errors.append(window_missing)
     except KeyboardInterrupt:
-        pass
-    except Exception as exc:  # pragma: no cover - command-level exercise
-        summary.errors.append(str(exc))
-        emit(str(exc), kind="error")
+        result.stop_reason = "interrupted"
+    except Exception as exc:
+        if isinstance(exc, getattr(device, "failsafe_error", ())):
+            result.stop_reason = "failsafe"
+            message = "Stopped by the failsafe: the mouse was in a corner of the screen."
+        else:
+            result.stop_reason = "error"
+            message = str(exc) if isinstance(exc, (ExpectedError, OSError)) else f"{type(exc).__name__}: {exc}"
+        result.errors.append(message)
+        notify.noted("error", message)
     finally:
-        if overlay:
-            overlay.stop()
-
-    summary.finish(state_machine.phase, state_machine.stats.to_dict(), ocr_data)
-    return summary
+        if reader:
+            reader.close()
+            result.ocr = dict(reader.values)
+        result.ended_at = time.time()
+        result.final_phase = machine.state
+        notify.finished(result)
+    return result

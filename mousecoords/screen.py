@@ -1,39 +1,99 @@
-"""Screenshot helpers with a Pillow fallback for headless/Xvfb sessions."""
+"""Screen capture. One :class:`Frame` per look, shared by every check made on it."""
 
 from __future__ import annotations
 
-from typing import Optional
+import sys
+from functools import cached_property
+from pathlib import Path
+from typing import Protocol
 
-try:
-    from PIL import ImageGrab
-    HAS_IMAGEGRAB = True
-except ImportError:
-    HAS_IMAGEGRAB = False
-    ImageGrab = None
+from PIL import Image
+
+from .errors import CaptureError
+
+Point = tuple[int, int]
+Rect = tuple[int, int, int, int]  # x, y, width, height
+Color = tuple[int, int, int]
 
 
-def capture_screen(region: Optional[tuple] = None):
-    """Capture the screen using Pillow ImageGrab, then pyautogui as fallback."""
-    if HAS_IMAGEGRAB:
-        bbox = None
-        if region is not None:
-            x, y, width, height = region
-            bbox = (x, y, x + width, y + height)
+class Frame:
+    """An RGB image of the screen in the same coordinates the mouse uses."""
+
+    def __init__(self, image: Image.Image):
+        self.image = image if image.mode == "RGB" else image.convert("RGB")
+
+    @property
+    def size(self) -> tuple[int, int]:
+        return self.image.size
+
+    def pixel(self, point: Point) -> Color | None:
+        """The colour at a point, or None when it is off screen."""
+        x, y = point
+        if not (0 <= x < self.image.width and 0 <= y < self.image.height):
+            return None
+        return self.image.getpixel((x, y))
+
+    def clip(self, rect: Rect | None) -> Rect:
+        """The part of a rectangle that is on screen; the whole screen for None."""
+        if rect is None:
+            return (0, 0, *self.size)
+        x, y, width, height = rect
+        left, top = max(0, x), max(0, y)
+        right, bottom = min(self.image.width, x + width), min(self.image.height, y + height)
+        return (left, top, max(0, right - left), max(0, bottom - top))
+
+    def crop(self, rect: Rect) -> Image.Image:
+        x, y, width, height = rect
+        return self.image.crop((x, y, x + width, y + height))
+
+    @cached_property
+    def bgr(self):
+        """The frame as an OpenCV array, converted once."""
+        import numpy as np
+
+        return np.asarray(self.image)[:, :, ::-1].copy()
+
+
+class Screen(Protocol):
+    def grab(self) -> Frame: ...
+
+
+class LiveScreen:
+    """The real desktop."""
+
+    def grab(self) -> Frame:
+        from PIL import ImageGrab
+
         try:
-            return ImageGrab.grab(bbox=bbox)
-        except Exception:
-            pass
+            image = ImageGrab.grab()
+        except Exception as exc:
+            raise CaptureError(f"Could not capture the screen: {exc}") from exc
+        if sys.platform == "darwin":
+            # Retina screenshots have more pixels than the mouse has points.
+            import pyautogui
 
-    import pyautogui
-    return pyautogui.screenshot(region=region)
+            logical = tuple(pyautogui.size())
+            if image.size != logical:
+                image = image.resize(logical, Image.Resampling.BOX)
+        return Frame(image)
 
 
-def get_pixel_color(x: int, y: int) -> tuple:
-    """Get the RGB color at a screen coordinate. Works on any OS."""
-    img = capture_screen(region=(x, y, 1, 1))
-    return img.getpixel((0, 0))[:3]
+class ImageScreen:
+    """A saved screenshot standing in for the desktop."""
+
+    def __init__(self, image: str | Path | Image.Image):
+        if not isinstance(image, Image.Image):
+            try:
+                with Image.open(image) as opened:
+                    image = opened.convert("RGB")
+            except (OSError, ValueError, Image.DecompressionBombError) as exc:
+                raise CaptureError(f"Could not read image '{image}': {exc}") from exc
+        self._frame = Frame(image)
+
+    def grab(self) -> Frame:
+        return self._frame
 
 
-def color_matches(color1: tuple, color2: tuple, tolerance: int) -> bool:
-    """Check whether two RGB colors match within a per-channel tolerance."""
-    return all(abs(a - b) <= tolerance for a, b in zip(color1, color2))
+def color_distance(first: Color, second: Color) -> int:
+    """The largest per-channel difference, the number a tolerance is compared with."""
+    return max(abs(a - b) for a, b in zip(first, second))

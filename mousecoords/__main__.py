@@ -1,5 +1,6 @@
-"""Allow running mousecoords as: python -m mousecoords"""
+import sys
+
+from mousecoords.cli import main
 
 if __name__ == "__main__":
-    from mousecoords.automator import main
-    main()
+    sys.exit(main())

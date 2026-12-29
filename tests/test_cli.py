@@ -1,391 +1,202 @@
-"""Tests for CLI argument parsing and command dispatch."""
+"""The command line without a desktop: everything here works from saved screenshots."""
 
-import os
 import json
-import subprocess
-import sys
+from importlib.resources import files
 
 import pytest
-from unittest.mock import patch
+from conftest import DemoDesktop
+from PIL import Image
 
-from mousecoords.automator import main
-from mousecoords.bundles import create_bundle
+from mousecoords import cli
+from mousecoords.cli import main
+
+REFERENCE = str(files("mousecoords") / "profiles/desktop_demo/assets/reference/screen.png")
 
 
-class TestCLIHelp:
-    def test_no_args_shows_help(self, capsys):
-        """Running with no args prints help and exits cleanly."""
-        with patch("sys.argv", ["mousecoords"]):
-            main()
-        captured = capsys.readouterr()
-        assert "usage:" in captured.out.lower() or "GUI automation" in captured.out
+@pytest.fixture(autouse=True)
+def workspace(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("MOUSECOORDS_PROFILES", raising=False)
+    monkeypatch.setattr(cli, "_screen_size", lambda: (1600, 900))
+    return tmp_path
 
-    def test_help_flag(self):
-        """--help exits with code 0."""
-        with patch("sys.argv", ["mousecoords", "--help"]):
-            with pytest.raises(SystemExit) as exc_info:
-                main()
-            assert exc_info.value.code == 0
 
-    def test_help_subprocess_headless(self):
-        """The top-level CLI should show help without requiring a display."""
-        env = os.environ.copy()
-        env.pop("DISPLAY", None)
-        env.pop("WAYLAND_DISPLAY", None)
-        result = subprocess.run(
-            [sys.executable, "-m", "mousecoords", "--help"],
-            cwd=os.getcwd(),
-            env=env,
-            capture_output=True,
-            text=True,
+@pytest.fixture
+def run_json(capsys):
+    def run(*arguments, code=0):
+        capsys.readouterr()  # drop what earlier commands printed
+        assert main([*arguments, "--json"]) == code
+        return json.loads(capsys.readouterr().out)
+
+    return run
+
+
+def test_reference_screenshot_matches_the_game():
+    desktop = DemoDesktop()
+    desktop.game.energy = 5
+    with Image.open(REFERENCE) as reference:
+        assert reference.convert("RGB").tobytes() == desktop.grab().image.tobytes(), (
+            "regenerate the reference screenshot"
         )
-        assert result.returncode == 0, result.stderr
-        assert "usage:" in result.stdout.lower()
-        assert "demo" in result.stdout
 
 
-class TestDoctorCommand:
-    def test_doctor_runs(self, capsys):
-        """Doctor command runs and produces output."""
-        with patch("sys.argv", ["mousecoords", "doctor"]):
-            main()
-        captured = capsys.readouterr()
-        assert "System Diagnostics" in captured.out
-        assert "pyautogui" in captured.out
-
-    def test_doctor_shows_pass_fail(self, capsys):
-        with patch("sys.argv", ["mousecoords", "doctor"]):
-            main()
-        captured = capsys.readouterr()
-        # Should have at least some PASS results
-        assert "PASS" in captured.out
-
-    def test_doctor_subprocess_headless(self):
-        """Doctor should report display issues instead of crashing headless."""
-        env = os.environ.copy()
-        env.pop("DISPLAY", None)
-        env.pop("WAYLAND_DISPLAY", None)
-        result = subprocess.run(
-            [sys.executable, "-m", "mousecoords", "doctor"],
-            cwd=os.getcwd(),
-            env=env,
-            capture_output=True,
-            text=True,
-        )
-        assert result.returncode == 0, result.stderr
-        assert "System Diagnostics" in result.stdout
-        assert "display" in result.stdout.lower()
-        assert "unexpected error" not in result.stdout
-        assert "requires an active DISPLAY/GUI session" in result.stdout
-
-    def test_doctor_json_subprocess_headless(self):
-        env = os.environ.copy()
-        env.pop("DISPLAY", None)
-        env.pop("WAYLAND_DISPLAY", None)
-        result = subprocess.run(
-            [sys.executable, "-m", "mousecoords", "doctor", "--json"],
-            cwd=os.getcwd(),
-            env=env,
-            capture_output=True,
-            text=True,
-        )
-        assert result.returncode == 0, result.stderr
-        payload = json.loads(result.stdout)
-        assert payload["total"] >= 1
-        assert payload["ok"] is False
-        assert any(check["name"] == "display" for check in payload["checks"])
+def test_inspect_a_saved_screenshot(run_json, workspace):
+    payload = run_json("profile", "inspect", "desktop_demo", "--image", REFERENCE, "--annotate", "out/seen.png")
+    assert (payload["detected_count"], payload["button_count"], payload["ok"]) == (2, 3, False)
+    harvest, boost, reset = payload["buttons"]
+    assert harvest["click_point"] == {"x": 170, "y": 300}
+    assert (harvest["detected"], harvest["actual_color"], harvest["tolerance"]) == (True, [220, 70, 70], 8)
+    assert (boost["detector"], boost["match_bounds"]["x"]) == ("template", 310)
+    assert not reset["detected"]
+    assert Image.open(workspace / "out/seen.png").size == (1280, 1024)
 
 
-class TestProfileCommand:
-    def test_profile_list(self, capsys):
-        with patch("sys.argv", ["mousecoords", "profile", "list"]):
-            main()
-        captured = capsys.readouterr()
-        assert "antimatter_dimensions" in captured.out
-        assert "desktop_demo" in captured.out
-
-    def test_profile_show(self, capsys):
-        with patch("sys.argv", ["mousecoords", "profile", "show"]):
-            main()
-        captured = capsys.readouterr()
-        assert "antimatter_dimensions" in captured.out.lower() or "Antimatter" in captured.out
-
-    def test_profile_show_builtin_default_without_profiles_dir(self, capsys, tmp_path):
-        with patch("mousecoords.config.get_profiles_dir", return_value=tmp_path):
-            with patch("sys.argv", ["mousecoords", "profile", "show"]):
-                main()
-        captured = capsys.readouterr()
-        assert "antimatter_dimensions" in captured.out.lower()
-
-    def test_profile_show_builtin_demo_without_profiles_dir(self, capsys, tmp_path):
-        with patch("mousecoords.config.get_profiles_dir", return_value=tmp_path):
-            with patch("sys.argv", ["mousecoords", "profile", "show", "desktop_demo"]):
-                main()
-        captured = capsys.readouterr()
-        assert "desktop_demo" in captured.out.lower()
-        assert "Harvest" in captured.out
-
-    def test_profile_show_missing(self, capsys):
-        with patch("sys.argv", ["mousecoords", "profile", "show", "-n", "nonexistent_xyz"]):
-            main()
-        captured = capsys.readouterr()
-        assert "not found" in captured.out.lower()
-
-    def test_profile_create(self, capsys, tmp_path):
-        with patch("mousecoords.automator.get_profiles_dir", return_value=tmp_path):
-            with patch("sys.argv", ["mousecoords", "profile", "create"]):
-                main()
-        captured = capsys.readouterr()
-        assert "Created" in captured.out
-
-    def test_profile_validate_default(self, capsys):
-        with patch("sys.argv", ["mousecoords", "profile", "validate"]):
-            main()
-        captured = capsys.readouterr()
-        assert "is valid" in captured.out
-
-    def test_profile_validate_sanitises_escape_sequences(self, capsys, tmp_path):
-        """A profile name carrying ANSI escapes must not reach the terminal (LOW-2)."""
-        evil = tmp_path / "evil.yaml"
-        evil.write_text(
-            'name: "pwn\\u001b[31mred\\u001b[0m"\n'
-            "resolution: [1280, 720]\n"
-            "poll_interval: 0.5\n"
-        )
-        with patch("sys.argv", ["mousecoords", "profile", "validate", str(evil)]):
-            try:
-                main()
-            except SystemExit:
-                # The invalid-profile branch exits non-zero; both branches print the name.
-                pass
-        captured = capsys.readouterr()
-        assert "\x1b" not in captured.out
-        assert "pwn" in captured.out
-
-    def test_profile_validate_json(self, capsys):
-        with patch("sys.argv", ["mousecoords", "profile", "validate", "--json"]):
-            main()
-        captured = capsys.readouterr()
-        payload = json.loads(captured.out)
-        assert payload["profile_name"] == "antimatter_dimensions"
-        assert payload["ok"] is True
-
-    def test_profile_validate_invalid_exits_nonzero(self, capsys, tmp_path):
-        invalid = tmp_path / "invalid.yaml"
-        invalid.write_text(
-            "name: broken\n"
-            "resolution: [1280]\n"
-            "poll_interval: 0\n"
-            "buttons: []\n"
-            "states: []\n"
-        )
-        with patch("sys.argv", ["mousecoords", "profile", "validate", str(invalid), "--json"]):
-            with pytest.raises(SystemExit) as exc_info:
-                main()
-        captured = capsys.readouterr()
-        payload = json.loads(captured.out)
-        assert exc_info.value.code == 1
-        assert payload["ok"] is False
-
-    def test_profile_validate_missing_profile_exits_cleanly(self, capsys):
-        with patch("sys.argv", ["mousecoords", "profile", "validate", "missing-profile.yaml"]):
-            with pytest.raises(SystemExit) as exc_info:
-                main()
-        captured = capsys.readouterr()
-        assert exc_info.value.code == 1
-        assert "could not be loaded" in captured.out.lower()
-
-    def test_profile_validate_malformed_yaml_exits_cleanly(self, capsys, tmp_path):
-        malformed = tmp_path / "broken.yaml"
-        malformed.write_text("name: [unterminated\n")
-        with patch("sys.argv", ["mousecoords", "profile", "validate", str(malformed), "--json"]):
-            with pytest.raises(SystemExit) as exc_info:
-                main()
-        captured = capsys.readouterr()
-        payload = json.loads(captured.out)
-        assert exc_info.value.code == 1
-        assert payload["ok"] is False
-        assert payload["issues"][0]["code"] == "profile_load_failed"
-
-    def test_profile_inspect_json(self, capsys):
-        payload = {
-            "profile_name": "demo",
-            "source": "demo",
-            "button_count": 1,
-            "detected_count": 1,
-            "ok": True,
-            "buttons": [],
-            "ocr": {},
-        }
-        with patch("mousecoords.automator._load_pyautogui"):
-            with patch("mousecoords.automator._resolve_profile") as mock_resolve:
-                mock_resolve.return_value = (object(), "demo.yaml")
-                with patch("mousecoords.inspector.inspect_profile", return_value=payload):
-                    with patch("sys.argv", ["mousecoords", "profile", "inspect", "demo", "--json"]):
-                        main()
-        captured = capsys.readouterr()
-        result = json.loads(captured.out)
-        assert result["ok"] is True
-        assert result["detected_count"] == 1
-
-    def test_profile_inspect_strips_terminal_escapes(self, capsys):
-        evil = "x\x1b]52;c;cHduZWQ=\x07y"
-        payload = {
-            "profile_name": evil,
-            "source": evil,
-            "button_count": 2,
-            "detected_count": 0,
-            "ok": False,
-            "buttons": [
-                {
-                    "name": evil,
-                    "detector": "template",
-                    "detected": False,
-                    "template": evil,
-                    "resolved_template": evil,
-                    "error": evil,
-                },
-                {
-                    "name": evil,
-                    "detector": "color",
-                    "detected": False,
-                    "click_point": {"x": 1, "y": 2},
-                    "expected_color": [0, 0, 0],
-                    "actual_color": [1, 1, 1],
-                },
-            ],
-            "ocr": {evil: {"text": evil, "number": None, "region": [0, 0, 1, 1]}},
-        }
-        with patch("mousecoords.automator._load_pyautogui"):
-            with patch("mousecoords.automator._resolve_profile") as mock_resolve:
-                mock_resolve.return_value = (object(), "demo.yaml")
-                with patch("mousecoords.inspector.inspect_profile", return_value=payload):
-                    with patch("sys.argv", ["mousecoords", "profile", "inspect", "demo", "--ocr"]):
-                        main()
-        out = capsys.readouterr().out
-        assert "\x1b" not in out and "\x07" not in out
-        assert "]52;c;cHduZWQ=" in out
-
-    def test_profile_inspect_missing_profile_exits_cleanly(self, capsys):
-        with patch("sys.argv", ["mousecoords", "profile", "inspect", "missing-profile.yaml", "--json"]):
-            with pytest.raises(SystemExit) as exc_info:
-                main()
-        captured = capsys.readouterr()
-        payload = json.loads(captured.out)
-        assert exc_info.value.code == 1
-        assert payload["issues"][0]["code"] == "profile_load_failed"
+def test_inspect_exit_codes():
+    assert main(["profile", "inspect", "desktop_demo", "--reference"]) == 0
+    assert main(["profile", "inspect", "desktop_demo", "--reference", "--require-all"]) == 1
 
 
-class TestRunCommand:
-    def test_run_dispatches_to_shared_command(self):
-        with patch("mousecoords.automator._run_command") as mock_run:
-            with patch("sys.argv", ["mousecoords", "run", "--dry-run", "--once", "--json"]):
-                main()
-        assert mock_run.call_count == 1
-        args = mock_run.call_args.kwargs
-        assert args["command_name"] == "run"
-        assert args["mode_label"] == "Automation Run"
-
-    def test_automate_dispatches_to_shared_command(self):
-        with patch("mousecoords.automator._run_command") as mock_run:
-            with patch("sys.argv", ["mousecoords", "automate", "--dry-run", "--once"]):
-                main()
-        assert mock_run.call_count == 1
-        args = mock_run.call_args.kwargs
-        assert args["command_name"] == "automate"
-        assert args["mode_label"] == "Game Automation"
-
-    def test_run_missing_profile_exits_cleanly(self):
-        env = os.environ.copy()
-        env.pop("DISPLAY", None)
-        env.pop("WAYLAND_DISPLAY", None)
-        result = subprocess.run(
-            [sys.executable, "-m", "mousecoords", "run", "-p", "missing_profile_xyz", "--once", "--json"],
-            cwd=os.getcwd(),
-            env=env,
-            capture_output=True,
-            text=True,
-        )
-        assert result.returncode == 1
-        assert "missing_profile_xyz" in result.stdout
-        assert "Traceback" not in result.stderr
+def test_inspect_explains_misses(capsys):
+    main(["profile", "inspect", "desktop_demo", "--reference"])
+    output = capsys.readouterr().out
+    assert "2 of 3 targets found" in output
+    assert "off by 157 (tolerance 8): rgb(51, 55, 63) at (420, 300), wanted rgb(70, 120, 220)" in output
 
 
-class TestBundleCommand:
-    def test_bundle_inspect_json(self, capsys, tmp_path):
-        bundle = create_bundle(tmp_path / "sample.zip", {"profile": "demo"})
-        with patch("sys.argv", ["mousecoords", "bundle", "inspect", str(bundle), "--json"]):
-            main()
-        captured = capsys.readouterr()
-        payload = json.loads(captured.out)
-        assert payload["manifest"]["profile"] == "demo"
-
-    def test_bundle_inspect_strips_terminal_escapes(self, capsys, tmp_path):
-        from zipfile import ZipFile
-
-        evil = tmp_path / "evil.zip"
-        with ZipFile(evil, "w") as zf:
-            zf.writestr("manifest.json", json.dumps({"note": "a\x1b]52;c;cHduZWQ=\x07b"}))
-            zf.writestr("\x1b[31mred.txt", "x")
-        with patch("sys.argv", ["mousecoords", "bundle", "inspect", str(evil)]):
-            main()
-        out = capsys.readouterr().out
-        assert "\x1b" not in out and "\x07" not in out
-        assert "note: a]52;c;cHduZWQ=b" in out
-        assert "red.txt" in out
-
-    def test_bundle_inspect_missing_exits_cleanly(self, capsys):
-        with patch("sys.argv", ["mousecoords", "bundle", "inspect", "missing.zip"]):
-            with pytest.raises(SystemExit) as exc_info:
-                main()
-        captured = capsys.readouterr()
-        assert exc_info.value.code == 1
-        assert "Bundle not found" in captured.out
+def test_validate(run_json, workspace):
+    assert run_json("profile", "validate", "desktop_demo")["ok"]
+    (workspace / "bad.yaml").write_text("name: bad\nbuttons:\n- {name: A, x: 1, y: 1, color: [0, 0, 999]}\n")
+    [issue] = run_json("profile", "validate", "bad.yaml", code=1)["issues"]
+    assert issue["code"] == "invalid_button_color"
+    [issue] = run_json("profile", "validate", "nope", code=1)["issues"]
+    assert issue["code"] == "profile_load_failed"
 
 
-class TestWatchCommand:
-    def test_watch_no_coords_exits(self, capsys):
-        """Watch without coordinates or --pick gives helpful error."""
-        with patch("sys.argv", ["mousecoords", "watch"]):
-            with pytest.raises(SystemExit):
-                main()
-
-    def test_watch_no_coords_subprocess_headless(self):
-        """Watch should validate arguments before importing GUI code."""
-        env = os.environ.copy()
-        env.pop("DISPLAY", None)
-        env.pop("WAYLAND_DISPLAY", None)
-        result = subprocess.run(
-            [sys.executable, "-m", "mousecoords", "watch"],
-            cwd=os.getcwd(),
-            env=env,
-            capture_output=True,
-            text=True,
-        )
-        assert result.returncode == 1
-        assert "Specify coordinates" in result.stdout
-        assert "Traceback" not in result.stderr
-
-    def test_watch_with_coords_subprocess_headless(self):
-        """GUI-dependent watch mode should fail cleanly when no display is available."""
-        env = os.environ.copy()
-        env.pop("DISPLAY", None)
-        env.pop("WAYLAND_DISPLAY", None)
-        result = subprocess.run(
-            [sys.executable, "-m", "mousecoords", "watch", "-x", "0", "-y", "0"],
-            cwd=os.getcwd(),
-            env=env,
-            capture_output=True,
-            text=True,
-        )
-        assert result.returncode == 1
-        assert "requires an active graphical session" in result.stdout
-        assert "Traceback" not in result.stderr
+def test_a_broken_profile_never_runs(workspace, capsys):
+    (workspace / "bad.yaml").write_text("name: bad\nbuttons:\n- {name: A, template: gone.png}\n")
+    assert main(["run", "-p", "bad.yaml", "--once"]) == 1
+    assert "references missing template 'gone.png'" in capsys.readouterr().err
 
 
-class TestMainModuleEntry:
-    def test_python_m_entry(self):
-        """mousecoords/__main__.py exists and is importable."""
-        import importlib
-        spec = importlib.util.find_spec("mousecoords.__main__")
-        assert spec is not None
+def test_create_edit_inspect(workspace, run_json, capsys):
+    assert main(["profile", "create", "my_game"]) == 0
+    assert run_json("profile", "validate", "my_game")["issues"] == []
+    assert "base_resolution: [1600, 900]" in (workspace / "profiles/my_game/profile.yaml").read_text()
+
+    path = workspace / "profiles/my_game/profile.yaml"
+    path.write_text(path.read_text() + "# my work\n")
+    assert main(["profile", "create", "my_game"]) == 1
+    assert "already exists" in capsys.readouterr().err
+    assert path.read_text().endswith("# my work\n")
+
+
+@pytest.mark.parametrize("name", ["../escape", "a/b", ".."])
+def test_create_stays_in_the_profiles_directory(name):
+    assert main(["profile", "create", name]) == 1
+
+
+def test_copied_profile_brings_its_images(workspace, run_json):
+    assert main(["studio", "new", "--output", "copy", "--from-profile", "desktop_demo"]) == 0
+    assert (workspace / "copy/assets/templates/boost.png").is_file()
+    payload = run_json("profile", "inspect", "copy", "--reference")
+    assert payload["detected_count"] == 2
+    assert payload["buttons"][1]["resolved_template"] == "copy/assets/templates/boost.png"
+
+
+def test_starter_quotes_awkward_names(run_json):
+    assert main(["studio", "new", "--output", "on"]) == 0
+    assert run_json("profile", "validate", "on")["profile_name"] == "on"
+
+
+def test_capture_from_an_image_is_found_again(workspace, capsys, run_json):
+    assert main(["capture", "-n", "bolt", "--image", REFERENCE, "--region", "310,276,40,44"]) == 0
+    snippet = capsys.readouterr().out
+    (workspace / "p.yaml").write_text(f"schema_version: 2\nname: p\ntargets:\n{snippet}")
+    [button] = run_json("profile", "inspect", "p.yaml", "--image", REFERENCE)["buttons"]
+    assert (button["detected"], button["click_point"]) == (True, {"x": 330, "y": 298})
+    assert main(["capture", "-n", "bolt", "--image", REFERENCE, "--region", "0,0,5,5"]) == 1
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["capture", "--image", REFERENCE],
+        ["capture", "--image", REFERENCE, "--region", "1270,0,40,40"],
+        ["capture", "--image", "none.png", "--region", "0,0,4,4"],
+        ["watch"],
+        ["play", "none.json"],
+        ["bundle", "inspect", "none.zip"],
+        ["profile", "show", "none"],
+        ["profile", "create"],
+        ["profile", "inspect", "desktop_demo", "--image", "none.png"],
+        ["profile", "inspect", "desktop_demo", "--reference", "--annotate", "x.nope"],
+    ],
+)
+def test_user_mistakes_are_one_line(arguments, capsys):
+    assert main(arguments) == 1
+    error = capsys.readouterr().err
+    assert error.startswith("error: ")
+    assert "Traceback" not in error
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["run", "--duration", "0"],
+        ["run", "--duration", "abc"],
+        ["play", "x.json", "--speed", "-1"],
+        ["play", "x.json", "--repeat", "0"],
+        ["capture", "--region", "1,2,3"],
+        ["capture", "--region", "1,2,0,3"],
+        ["profile", "inspect", "--confidence", "1.5"],
+        ["nonsense"],
+    ],
+)
+def test_bad_arguments_are_usage_errors(arguments):
+    with pytest.raises(SystemExit) as exit_:
+        main(arguments)
+    assert exit_.value.code == 2
+
+
+def test_play_dry_run(workspace, capsys):
+    (workspace / "m.json").write_text(
+        '{"events": [{"type": "mouse_click", "timestamp": 3, "x": 1, "y": 2, "button": "right"}]}'
+    )
+    assert main(["play", "m.json", "--dry-run", "--speed", "2"]) == 0
+    assert capsys.readouterr().out == "   1.500s  right button down at (1, 2)\n"
+
+
+def test_profile_text_cannot_drive_the_terminal(workspace, capsys):
+    (workspace / "evil.yaml").write_text(
+        'name: "a\\e[2Jb"\nbuttons:\n- {name: "x\\e]0;y\\a", x: 1, y: 1, color: [1, 1, 1]}\n'
+    )
+    main(["profile", "validate", "evil.yaml"])
+    main(["profile", "inspect", "evil.yaml", "--image", REFERENCE])
+    main(["profile", "show", "evil.yaml"])
+    assert "\x1b" not in capsys.readouterr().out
+
+
+def test_every_command_has_help(capsys):
+    commands = [
+        "run",
+        "automate",
+        "profile",
+        "studio",
+        "coords",
+        "capture",
+        "ocr",
+        "watch",
+        "windows",
+        "record",
+        "play",
+        "demo",
+        "doctor",
+        "bundle",
+    ]
+    for command in commands:
+        with pytest.raises(SystemExit) as exit_:
+            main([command, "--help"])
+        assert exit_.value.code == 0
+    assert main([]) == 0
+    overview = capsys.readouterr().out
+    assert all(f"\n    {command} " in overview for command in commands)

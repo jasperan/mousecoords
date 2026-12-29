@@ -1,0 +1,33 @@
+# Plays the game that `mousecoords demo launch` opens at (120, 120).
+schema_version: 2
+kind: desktop
+name: desktop_demo
+game: mousecoords Demo Lab
+runtime:
+  poll_interval: 0.05
+  color_tolerance: 8
+  scale_mode: none          # the demo window has a fixed position and size
+targets:
+  - name: Harvest
+    selectors:
+      - {type: color, point: [170, 300], rgb: [220, 70, 70]}
+    action: {type: click, cooldown: 0.15}
+  - name: Boost
+    selectors:              # tried in order, the first hit wins
+      - {type: template, path: assets/templates/boost.png, confidence: 0.9, rect: [120, 120, 420, 300]}
+      - {type: color, point: [295, 300], rgb: [70, 170, 70]}
+    action: {type: click, cooldown: 0.3}
+  - name: Reset
+    selectors:
+      - {type: color, point: [420, 300], rgb: [70, 120, 220]}
+    action: {type: click, cooldown: 0.3}
+states:
+  - name: farming
+    watch: [Reset, Boost, Harvest]
+    transitions: {Reset: done}
+  - name: done
+    watch: []               # nothing to watch: the run ends here
+regions:
+  - {name: energy, rect: [160, 208, 100, 36], ocr: {mode: number}}
+assets:
+  reference: assets/reference/screen.png

@@ -1,169 +1,108 @@
-"""Debug bundle creation and inspection utilities."""
+"""Debug bundles: one zip with everything needed to understand a run."""
 
 from __future__ import annotations
 
+import io
 import json
-import tempfile
+import os
 from datetime import datetime, timezone
 from pathlib import Path
-from zipfile import ZIP_DEFLATED, ZipFile
+from zipfile import ZIP_DEFLATED, BadZipFile, ZipFile
 
-import yaml
+from .annotate import annotate
+from .config import Profile, profile_to_data, to_yaml
+from .doctor import collect_diagnostics, diagnostics_to_dict
+from .errors import BundleError
+from .locator import Locator, place
+from .report import Report
+from .runtime import RunResult
+from .screen import Screen
 
-from .config import profile_to_data
-from .doctor import collect_diagnostics
-from .screen import capture_screen
+# `ZipFile.read` returns a whole member in memory, so refuse a crafted or corrupt
+# manifest that would inflate to hundreds of MB. A real one is a few KB.
+MAX_MANIFEST_BYTES = 8 * 1024 * 1024
 
 
-def capture_bundle_screenshot(output_dir: str | Path, name: str = "screen.png") -> Path | None:
-    """Capture a screenshot for a debug bundle if the environment allows it."""
-    output_path = Path(output_dir) / name
+def create_bundle(directory: str | Path, profile: Profile, result: RunResult, screen: Screen, report: Report) -> Path:
+    """Write ``run-<time>.zip``, readable only by the current user: it contains screenshots."""
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    created = datetime.now(timezone.utc)
+    manifest = {
+        "bundle_version": 2,
+        "created_at": created.isoformat(),
+        "profile": profile.name,
+        "command": result.command,
+        "dry_run": result.dry_run,
+        "stop_reason": result.stop_reason,
+        "final_phase": result.final_phase,
+        "iterations": result.cycle_count,
+        "error_count": len(result.errors),
+    }
+    summary = result.to_dict()
+    files: dict[str, str | bytes] = {
+        "manifest.json": _json(manifest),
+        "summary.json": _json(summary),
+        "stats.json": _json(summary["stats"]),
+        "actions.json": _json(summary["actions"]),
+        "doctor.json": _json(diagnostics_to_dict(collect_diagnostics())["checks"]),
+        "profile.yaml": to_yaml(profile_to_data(profile)),
+        "report.html": report.html(),
+        **_screenshots(profile, screen),
+    }
+
+    path, number = directory / f"run-{created:%Y%m%dT%H%M%SZ}.zip", 1
+    while path.exists():
+        number += 1
+        path = directory / f"run-{created:%Y%m%dT%H%M%SZ}-{number}.zip"
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+    with os.fdopen(descriptor, "wb") as stream, ZipFile(stream, "w", ZIP_DEFLATED) as archive:
+        for name, content in files.items():
+            archive.writestr(name, content)
+    return path
+
+
+def _screenshots(profile: Profile, screen: Screen) -> dict[str, bytes]:
+    """The final screen, plain and annotated. A bundle is still useful without them."""
+    images = {}
     try:
-        image = capture_screen()
-    except Exception:
-        return None
-
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    image.save(output_path)
-    return output_path
-
-
-def create_bundle(
-    path: str | Path,
-    manifest: dict,
-    *,
-    json_payloads: dict[str, object] | None = None,
-    text_payloads: dict[str, str] | None = None,
-    attachments: list[tuple[str, str | Path]] | None = None,
-    profile_path: str | Path | None = None,
-    profile_text: str | None = None,
-    doctor_results: list[dict] | None = None,
-    stats: dict | None = None,
-    actions: list[dict] | None = None,
-    screenshots: list[str | Path] | None = None,
-) -> Path:
-    """Create a zip bundle containing run metadata and optional artifacts."""
-    bundle_path = Path(path)
-    bundle_path.parent.mkdir(parents=True, exist_ok=True)
-
-    enriched_manifest = dict(manifest)
-    enriched_manifest.setdefault("created_at", datetime.now(timezone.utc).isoformat())
-    enriched_manifest.setdefault("bundle_version", 1)
-
-    with ZipFile(bundle_path, "w", compression=ZIP_DEFLATED) as zf:
-        zf.writestr("manifest.json", json.dumps(enriched_manifest, indent=2, sort_keys=True))
-
-        if profile_path is not None:
-            zf.write(profile_path, arcname="profile.yaml")
-        elif profile_text is not None:
-            zf.writestr("profile.yaml", profile_text)
-
-        if doctor_results is not None:
-            zf.writestr("doctor.json", json.dumps(doctor_results, indent=2, sort_keys=True))
-
-        if stats is not None:
-            zf.writestr("stats.json", json.dumps(stats, indent=2, sort_keys=True))
-
-        if actions is not None:
-            zf.writestr("actions.json", json.dumps(actions, indent=2, sort_keys=True))
-
-        for name, payload in (json_payloads or {}).items():
-            zf.writestr(name, json.dumps(payload, indent=2, sort_keys=True))
-
-        for name, payload in (text_payloads or {}).items():
-            zf.writestr(name, payload)
-
-        for screenshot in screenshots or []:
-            screenshot_path = Path(screenshot)
-            if screenshot_path.exists():
-                zf.write(screenshot_path, arcname=f"screenshots/{screenshot_path.name}")
-
-        for arcname, attachment in attachments or []:
-            attachment_path = Path(attachment)
-            if attachment_path.exists():
-                zf.write(attachment_path, arcname=arcname)
-
-    return bundle_path
+        frame = screen.grab()
+        images["screenshots/screen.png"] = _png(frame.image)
+        placement = place(profile, frame.size)
+        detections = Locator(profile).locate_all(frame, placement)
+        images["screenshots/annotated.png"] = _png(annotate(frame, detections))
+    except Exception as exc:
+        images["screenshots/missing.txt"] = f"{type(exc).__name__}: {exc}\n".encode()
+    return images
 
 
-# A manifest is normally a few KB. Refuse to decompress an implausibly large one:
-# `ZipFile.read` returns the whole member in memory, so a crafted (or corrupt) bundle
-# whose manifest inflates to hundreds of MB would otherwise exhaust memory here.
-_MAX_MANIFEST_BYTES = 8 * 1024 * 1024
+def _png(image) -> bytes:
+    buffer = io.BytesIO()
+    image.save(buffer, "PNG")
+    return buffer.getvalue()
+
+
+def _json(value: object) -> str:
+    return json.dumps(value, indent=2)
 
 
 def inspect_bundle(path: str | Path) -> dict:
-    """Return the manifest and file listing for a bundle."""
-    bundle_path = Path(path)
-    with ZipFile(bundle_path) as zf:
-        manifest_info = zf.getinfo("manifest.json")
-        if manifest_info.file_size > _MAX_MANIFEST_BYTES:
-            raise ValueError(
-                f"Bundle manifest is {manifest_info.file_size} bytes, above the "
-                f"{_MAX_MANIFEST_BYTES}-byte limit; refusing to read it."
-            )
-        manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
-        return {
-            "path": str(bundle_path),
-            "manifest": manifest,
-            "files": sorted(zf.namelist()),
-        }
-
-
-def collect_runtime_bundle_inputs(*, profile, result) -> dict:
-    """Collect standard inputs for a debug bundle from a runtime result."""
-    result_dict = result.to_dict() if hasattr(result, "to_dict") else {}
-    actions = [
-        action.to_dict() if hasattr(action, "to_dict") else action
-        for action in getattr(result, "actions", [])
-    ]
-    manifest = {
-        "profile": profile.name,
-        "command": getattr(result, "command", "run"),
-        "dry_run": result.dry_run,
-        "final_phase": result.final_phase,
-        "iterations": getattr(result, "iterations", 0),
-        "error_count": len(result.errors),
-    }
-    doctor_results = [
-        {
-            "name": check.name,
-            "passed": check.passed,
-            "detail": check.detail,
-            "required": check.required,
-        }
-        for check in collect_diagnostics()
-    ]
-
-    screenshot_dir = Path(tempfile.mkdtemp(prefix="mousecoords-bundle-"))
-    screenshot = capture_bundle_screenshot(screenshot_dir)
-    screenshots = [screenshot] if screenshot is not None else []
-
-    return {
-        "manifest": manifest,
-        "profile_text": yaml.dump(profile_to_data(profile), default_flow_style=False, sort_keys=False),
-        "doctor_results": doctor_results,
-        "stats": result.stats,
-        "actions": actions,
-        "json_payloads": {"summary.json": result_dict} if result_dict else {},
-        "screenshots": screenshots,
-    }
-
-
-def create_debug_bundle(*, bundle_dir: str | Path, inputs: dict) -> Path:
-    """Create a timestamped debug bundle from collected runtime inputs."""
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    bundle_path = Path(bundle_dir) / f"run-{timestamp}.zip"
-    return create_bundle(
-        bundle_path,
-        inputs["manifest"],
-        profile_text=inputs.get("profile_text"),
-        profile_path=inputs.get("profile_path"),
-        doctor_results=inputs.get("doctor_results"),
-        stats=inputs.get("stats"),
-        actions=inputs.get("actions"),
-        json_payloads=inputs.get("json_payloads"),
-        text_payloads=inputs.get("text_payloads"),
-        attachments=inputs.get("attachments"),
-        screenshots=inputs.get("screenshots"),
-    )
+    """The manifest and file list of a bundle."""
+    try:
+        with ZipFile(path) as archive:
+            info = archive.getinfo("manifest.json")
+            if info.file_size > MAX_MANIFEST_BYTES:
+                raise BundleError(
+                    f"The manifest in '{path}' is {info.file_size} bytes, more than the {MAX_MANIFEST_BYTES} limit."
+                )
+            manifest = json.loads(archive.read(info))
+            files = sorted(archive.namelist())
+    except FileNotFoundError as exc:
+        raise BundleError(f"No such file: '{path}'.") from exc
+    except KeyError as exc:
+        raise BundleError(f"'{path}' has no manifest.json, so it is not a bundle.") from exc
+    except (BadZipFile, OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise BundleError(f"'{path}' is not a readable bundle: {exc}.") from exc
+    if not isinstance(manifest, dict):
+        raise BundleError(f"The manifest in '{path}' is not a mapping.")
+    return {"path": str(path), "manifest": manifest, "files": files}
