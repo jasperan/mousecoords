@@ -1,288 +1,182 @@
 # mousecoords
 
-GUI automation toolkit with computer vision, macro recording, and game automation.
+Automate a desktop program by what is on the screen, from a terminal.
 
-What started as a 5-line coordinate grabber is now a full automation platform:
+You describe buttons in a YAML file: a pixel color, an image or a piece of text. mousecoords looks for them and
+clicks. Before it touches the mouse, it can show you exactly what it sees. It is meant for programs without an API:
+games, old business software, installers, kiosks.
 
-- **Computer Vision** (find buttons by template matching with OpenCV, not hardcoded pixels)
-- **OCR** (read numbers and text from the screen with Tesseract)
-- **Macro Record/Replay** (record mouse and keyboard, save as JSON, replay at any speed)
-- **Safe Run Mode** (dry-run profiles, bound runs by duration, and emit JSON summaries)
-- **Debug Bundles** (capture manifests, stats, doctor output, and screenshots for bug reports)
-- **Studio Scaffolds** (bootstrap profile-pack directories that are ready for templates and reference captures)
-- **Visual Overlay** (transparent HUD with crosshair, button markers, and status)
-- **State Machine** (structured game automation with named phases and transitions)
-- **Rich Dashboard** (live terminal UI with stats, event log, and button status)
-- **YAML Profiles** (resolution-independent, shareable configuration)
+![A terminal running a profile next to the demo game it plays](docs/media/run.gif)
 
-## Quick proof it works
-
-If you're evaluating the repo on a headless Linux machine, you can now prove the
-real automation loop works without hunting for a separate target application:
+That is a real run against the built-in demo game, slowed down so the clicks can be followed. Try it yourself:
 
 ```bash
-# Machine-readable environment preflight
-python -m mousecoords doctor --json
-
-# Launch a deterministic demo target, run the real runtime against it, and print proof
-xvfb-run -a python -m mousecoords demo smoke --json
-
-# Same flow, but also capture a debug bundle you can inspect afterwards
-xvfb-run -a python -m mousecoords demo smoke --debug --bundle-dir bundles --json
-# then inspect the exact bundle_path returned by the previous JSON payload
-python -m mousecoords bundle inspect bundles/run-20260403T031431Z.zip --json
+uvx --from "mousecoords[all] @ git+https://github.com/jasperan/mousecoords" mousecoords demo smoke
 ```
-
-If you want to drive the demo in separate steps, this works too:
-
-```bash
-xvfb-run -a bash -lc '
-  python -m mousecoords demo launch --state-file /tmp/mousecoords-demo.json --duration 3 &
-  demo_pid=$!
-  sleep 0.5
-  python -m mousecoords profile inspect profiles/desktop_demo --json --require-all
-  python -m mousecoords run -p profiles/desktop_demo --once --json
-  wait "$demo_pid" || true
-'
-cat /tmp/mousecoords-demo.json
-```
-
-## Installation
-
-<!-- one-command-install -->
-> **One-command install** (clone, configure, and run in a single step):
->
-> ```bash
-> curl -fsSL https://raw.githubusercontent.com/jasperan/mousecoords/main/install.sh | bash
-> ```
->
-> <details><summary>Advanced options</summary>
->
-> Override install location:
-> ```bash
-> PROJECT_DIR=/opt/myapp curl -fsSL https://raw.githubusercontent.com/jasperan/mousecoords/main/install.sh | bash
-> ```
->
-> Or install manually:
-> ```bash
-> git clone https://github.com/jasperan/mousecoords.git
-> cd mousecoords
-> pip install -e ".[all]"
-> ```
-> </details>
-
-### Optional dependencies
-
-Install only what you need:
-
-```bash
-pip install -e ".[vision]"    # OpenCV template matching
-pip install -e ".[ocr]"       # Tesseract OCR
-pip install -e ".[record]"    # Macro recording (pynput)
-pip install -e ".[tui]"       # Rich terminal dashboard
-pip install -e ".[all]"       # Everything
-```
-
-For OCR, also install Tesseract system-wide:
-```bash
-# Ubuntu/Debian
-sudo apt install tesseract-ocr
-# macOS
-brew install tesseract
-# Windows: download from https://github.com/UB-Mannheim/tesseract/wiki
-```
-
-## Usage
-
-### Grab coordinates
-
-```bash
-mousecoords coords
-# Press SPACE to capture position + RGB color, Q to quit
-```
-
-### Game automation
-
-```bash
-# Safe preview mode (no clicking, single cycle, JSON summary)
-mousecoords run -p my_game --dry-run --once --json
-
-# Default profile (Antimatter Dimensions)
-mousecoords automate
-
-# Custom profile
-mousecoords automate -p my_game
-
-# With visual overlay and OCR
-mousecoords automate --overlay --ocr
-
-# Bounded runs and debug bundles
-mousecoords automate -p my_game --duration 30 --debug --bundle-dir bundles
-mousecoords bundle inspect bundles/run-20260403T031431Z.zip --json
-
-# Simple mode (no Rich dashboard)
-mousecoords automate --simple
-
-# Built-in deterministic demo target
-mousecoords demo smoke --json
-mousecoords demo pack --output profiles/demo_lab
-mousecoords demo launch --state-file /tmp/mousecoords-demo.json
-```
-
-### Record and replay macros
-
-```bash
-# Record (press ESC to stop)
-mousecoords record -o recordings/my_macro.json
-mousecoords record --moves  # also capture mouse movement
-
-# Replay
-mousecoords play recordings/my_macro.json
-mousecoords play recordings/my_macro.json -s 2.0        # 2x speed
-mousecoords play recordings/my_macro.json -s 0.5 --loop # half speed, forever
-```
-
-### Template capture (for CV matching)
-
-```bash
-mousecoords capture -n galaxy_button
-# Position mouse at top-left of button, SPACE
-# Position mouse at bottom-right, SPACE
-# Saves templates/galaxy_button.png
-```
-
-Then reference in your profile YAML:
-```yaml
-buttons:
-  - name: Antimatter Galaxies
-    template: templates/galaxy_button.png
-    cooldown: 1.0
-```
-
-### OCR reader
-
-```bash
-mousecoords ocr
-# Select screen region with two SPACE presses
-# Reads and displays text + parsed number
-```
-
-### Profile management
-
-```bash
-mousecoords profile list       # list available profiles
-mousecoords profile create     # generate default YAML
-mousecoords profile show       # display profile contents
-mousecoords profile validate   # validate the default/built-in profile
-mousecoords profile validate my_game.yaml --json
-mousecoords profile inspect my_game.yaml --json    # detect targets without clicking
-```
-
-Validation catches broken template paths, bad state references, duplicate button/state
-names, invalid OCR regions, and malformed button metadata before you start a run.
-Inspection adds a live screen preflight so you can confirm what mousecoords sees before
-you allow a real automation run.
-
-### Studio scaffold
-
-```bash
-# Create a blank profile-pack scaffold
-mousecoords studio new --output profiles/calculator
-
-# Copy an existing profile into a pack directory
-mousecoords studio new --output profiles/calculator --from-profile antimatter_dimensions
-mousecoords studio new --output profiles/demo_copy --from-profile desktop_demo
-```
-
-This creates:
 
 ```text
-profiles/
-  calculator/
-    profile.yaml
-    assets/
-      templates/
-      reference/
+It works. The game was played to its end in 2.5s.
+  clicks sent       14
+  clicks received   14 (Harvest 10, Boost 3, Reset 1)
+  looks at screen   26
 ```
 
-## Profiles
+The game lights up its buttons only when they can be used, so the run succeeds only if the screen is really read. On
+Linux without a desktop the command starts a virtual display by itself, if `xvfb` is installed.
 
-Profiles are YAML files in `profiles/` that define everything about an automation target:
+## Install
 
-```yaml
-name: antimatter_dimensions
-game: Antimatter Dimensions
-resolution: [3840, 2160]      # coordinates are relative to this
-poll_interval: 0.5            # seconds between screen checks
-color_tolerance: 3            # RGB matching tolerance
-
-buttons:
-  - name: Dimension Boost
-    x: 860
-    y: 909
-    color: [103, 196, 90]     # expected RGB when clickable
-    cooldown: 1.0             # seconds between clicks
-    # template: path/to.png   # use CV matching instead of color
-
-states:
-  - name: farming
-    monitor_buttons: [Dimension Boost, Big Crunch, Max Ticks]
-    transitions:
-      Big Crunch: crunching   # when Big Crunch is clicked, go to "crunching"
-    max_actions:
-      Dimension Boost: 22    # limit per cycle
-
-ocr_regions:
-  antimatter_count: [700, 50, 400, 40]  # x, y, width, height
-```
-
-Profiles auto-scale coordinates when `resolution` differs from your screen.
-
-Anywhere a profile path is accepted, you can point at a flat YAML file, a pack's
-`profile.yaml`, or the pack directory itself.
-
-## Debug Bundles
-
-When a run behaves unexpectedly, export a reproducible bundle:
+Python 3.10 or newer, with [uv](https://docs.astral.sh/uv/):
 
 ```bash
-mousecoords run -p my_game --duration 10 --debug --bundle-dir bundles
-mousecoords bundle inspect bundles/run-20260403T031431Z.zip --json
+uv tool install "mousecoords[all] @ git+https://github.com/jasperan/mousecoords"
+mousecoords doctor
 ```
 
-Bundles include the manifest, serialized profile, doctor output, final stats, action log,
-and a screenshot when capture succeeds.
+`pipx install` takes the same argument. `doctor` checks the machine and says what is missing.
 
-Treat bundles as sensitive: screenshots and diagnostics may include visible on-screen data.
+| Platform | Notes |
+|---|---|
+| Linux | X11 only. Wayland does not let one program read or control another. The demo and `--overlay` need `python3-tk` when you use the system's Python. |
+| Windows | Works without extra setup. |
+| macOS | Allow Screen Recording and Accessibility for your terminal in System Settings. |
 
-## Architecture
+`[all]` can be split up: `[vision]` finds images that are not identical to the pixel, `[ocr]` reads text and also needs
+the [tesseract](https://tesseract-ocr.github.io/tessdoc/Installation.html) program, `[record]` records macros and listens
+to keys in any window, `[tui]` draws the dashboard.
 
-```
-mousecoords/
-├── config.py          # YAML profile system with resolution scaling
-├── runtime.py         # shared run/automate execution engine
-├── bundles.py         # debug bundle export + inspection
-├── vision.py          # OpenCV template matching + Tesseract OCR
-├── screen.py          # screenshot + pixel-color helpers (Pillow/pyautogui)
-├── recorder.py        # Input recording and replay engine
-├── overlay.py         # Transparent tkinter HUD overlay
-├── studio.py          # profile-pack scaffold creation
-├── demo.py            # deterministic demo target + end-to-end smoke run
-├── inspector.py       # live profile preflight (what automation sees)
-├── doctor.py          # environment diagnostics
-├── watcher.py         # live pixel/region color-change watcher
-├── state_machine.py   # FSM with phases, limits, and transitions
-├── tui.py             # Rich live dashboard
-└── automator.py       # CLI entry point orchestrating everything
+## Automate your own program
+
+**1. Create a profile.** This makes `profiles/my_app/` with a commented `profile.yaml` and a place for images.
+
+```bash
+mousecoords profile create my_app
 ```
 
-## Original tools
+**2. Point at things.** Both commands print an entry to paste under `targets:`.
 
-The original scripts are preserved at the repo root:
+```bash
+mousecoords coords -p my_app --yaml       # SPACE reads the pixel under the mouse
+mousecoords capture -p my_app -n save     # SPACE on two corners saves an image of a button
+```
 
-- `coords.py`: the original 5-line coordinate grabber
-- `dimension_mini.py`: the original Antimatter Dimensions automator (Windows-only)
+CTRL does the same as SPACE and types nothing into your program. Both commands take the pointer away for a moment,
+so that you get the button as it looks when the mouse is not on it.
 
-## License
+```yaml
+targets:
+  - name: Save
+    selectors:                # tried in order, the first hit wins
+      - {type: template, path: assets/templates/save.png}
+      - {type: color, point: [612, 480], rgb: [37, 99, 235]}
+    action: {type: click, cooldown: 1.0}
+```
+
+**3. Look.** See what the profile finds right now. Nothing is clicked, and every miss comes with its reason.
+
+```bash
+mousecoords profile inspect my_app --annotate seen.png
+```
+
+<img src="docs/media/inspect.png" width="420" alt="The demo game with a labeled box around every target; the unusable Reset button is marked wrong color">
+
+```text
+desktop_demo: 2 of 3 targets found on the screen now
+  found    Harvest  color     rgb(220, 70, 70) at (170, 300)
+  found    Boost    template  match 1.00 at (310, 276)
+  missing  Reset    color     off by 157 (tolerance 8): rgb(51, 55, 63) at (420, 300), wanted rgb(70, 120, 220)
+```
+
+**4. Rehearse, then run.** A dry run uses the same detection as a real one. It clicks nothing, so it stays in one state;
+start it in another with `--state`. The report has a picture of every action.
+
+```bash
+mousecoords run -p my_app --dry-run --duration 30 --report rehearsal.html
+mousecoords run -p my_app --report run.html
+```
+
+<img src="docs/media/report.png" width="640" alt="An HTML report listing each click with a cropped screenshot, the time and the matched color">
+
+Ctrl+C stops a run. So does pushing the mouse into a corner of the screen. A run exits with 0 when it did its job, 1 when
+it failed or ran out of time before a final state, and 130 when you stopped it.
+
+## What a profile can do
+
+- **Find** targets by pixel color, by image or by text, with fallbacks. A disabled button does not count as the enabled
+  one, "Uninstall" does not count as "Install", and equal matches are pointed out so you can choose one.
+- **Act**: click, double, right or middle click, type text, press keys, scroll or move the pointer.
+- **Follow states**: watch different targets at different times, limit how often each is used, give up or take another
+  way after a timeout, and end when done.
+- **Fit other screens**: coordinates and images scale to the screen, or follow a window wherever it is. A run does not
+  click through another window that covers it.
+- **Read** numbers and text from regions of the screen.
+
+The [profile reference](docs/profiles.md) has every key. The profile of the demo game is a
+[complete example](mousecoords/profiles/desktop_demo/profile.yaml), and `mousecoords demo pack --output my_demo` gives you
+a copy to change.
+
+## Test a profile without a desktop
+
+`inspect` also reads saved screenshots, so a profile can be checked in CI or on a server:
+
+```bash
+mousecoords profile inspect my_app --save-reference          # once, with the program open
+mousecoords profile inspect my_app --reference --require-all # anywhere; exit code 1 if a target is missing
+```
+
+## Macros
+
+For a fixed sequence, record it. Drags, mouse buttons, held keys and timing are kept.
+
+```bash
+mousecoords record -o login.json     # ESC stops. Passwords you type are recorded too.
+mousecoords play login.json --dry-run
+mousecoords play login.json --speed 2 --repeat 3
+```
+
+A macro is JSON and can be edited, for example to [wait for a color](docs/macros.md) before going on.
+
+## Other commands
+
+| Command | |
+|---|---|
+| `coords` | read positions and colors under the mouse |
+| `ocr --region X,Y,W,H` | read text from a part of the screen |
+| `watch --region X,Y,W,H --once` | wait until something changes |
+| `windows` | list window titles and positions |
+| `run --debug` | save a zip with the report, profile, settings and screenshots of a run |
+
+Most commands take `--json` and set an exit code, so scripts and agents can use them. Every command has `--help`.
+
+From Python, for logic that does not fit in a profile:
+
+```python
+import mousecoords
+
+profile = mousecoords.load("my_app")
+seen = mousecoords.look(profile)  # or look(profile, "screenshot.png")
+if seen["Save"].found:
+    result = mousecoords.run(profile, duration=30)
+    print(result.stop_reason, result.counts)
+```
+
+## Good to know
+
+- Debug bundles, reports and reference screenshots show what was on your screen. Look before you share them.
+- Many online games forbid automation. Check the rules of the program you automate.
+- Finding text is slower and less certain than finding an image. Give text selectors a `rect` to search in.
+- On Windows and macOS only the main monitor is seen.
+
+## Development
+
+```bash
+git clone https://github.com/jasperan/mousecoords && cd mousecoords
+uv sync
+uv run pytest          # with xvfb installed this includes real windows, clicks and keys
+uv run ruff check
+```
+
+[CHANGELOG.md](CHANGELOG.md) lists what changed in 3.0 and how to move from 2.x. The project began as the
+[five-line coordinate grabber](legacy/coords.py) that gave it its name.
 
 [Mozilla Public License 2.0](LICENSE)

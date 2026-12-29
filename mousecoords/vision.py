@@ -1,292 +1,244 @@
-"""Computer vision engine: template matching, pixel detection, and OCR."""
+"""Finding images and text inside a frame."""
 
 from __future__ import annotations
 
 import re
-from typing import Optional
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from difflib import SequenceMatcher
+from functools import cache
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageChops, ImageFilter, ImageOps, ImageStat
 
-from .backends.screen import ScreenBackend
-from .screen import capture_screen, color_matches, get_pixel_color
+from .errors import OcrUnavailable
+from .screen import Frame, Rect
 
-try:
-    import numpy as np
-    import cv2
-    HAS_CV2 = True
-except ImportError:
-    HAS_CV2 = False
-
-try:
-    import pytesseract
-    HAS_TESSERACT = True
-except ImportError:
-    HAS_TESSERACT = False
+_NUMBER = re.compile(r"[-+]?(?:\d[\d,]*\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
+_NO_PROGRAM = "The tesseract program is not installed or not on PATH."
 
 
-class _SystemScreenBackend:
-    """Screen backend backed by the package's Pillow/pyautogui capture helpers."""
+@dataclass(frozen=True)
+class Match:
+    """The best place found, whether or not it is good enough."""
 
-    def screenshot(self, region: Optional[tuple] = None) -> Image.Image:
-        return capture_screen(region=region)
-
-    def get_pixel_color(self, x: int, y: int) -> tuple:
-        return get_pixel_color(x, y)
+    rect: Rect
+    score: float
+    text: str = ""
 
 
-class VisionEngine:
-    """Cross-platform vision engine for GUI automation.
+def load_template(path: str | Path) -> Image.Image:
+    with Image.open(path) as image:
+        return image.convert("RGB")
 
-    Uses pyautogui screenshots + OpenCV for analysis, replacing
-    Windows-only win32gui/gdi32 pixel reads.
+
+# ----------------------------------------------------------------------
+# Templates
+# ----------------------------------------------------------------------
+
+
+def match_template(frame: Frame, template: Image.Image, needed: float, rect: Rect | None = None) -> list[Match]:
+    """Every match that scores enough, in reading order, or else the best one. Empty when it does not fit.
+
+    Without OpenCV only pixel for pixel copies count.
     """
+    area = frame.clip(rect)
+    if template.width > area[2] or template.height > area[3]:
+        return []
+    opencv = _opencv()
+    if opencv is None:
+        return reading_order(_match_exact(frame, template, area))
+    x, y, width, height = area
+    places = opencv.match(frame.bgr[y : y + height, x : x + width], template, needed)
+    return reading_order([Match((x + left, y + top, *template.size), score) for left, top, score in places])
 
-    def __init__(
-        self,
-        color_tolerance: int = 3,
-        screen_backend: Optional[ScreenBackend] = None,
-    ):
-        self.color_tolerance = color_tolerance
-        self.screen_backend = screen_backend or _SystemScreenBackend()
-        self._template_cache: dict[str, object] = {}
 
-    def _capture_pil(self, region: Optional[tuple] = None) -> Image.Image:
-        image = self.screen_backend.screenshot(region=region)
-        if isinstance(image, Image.Image):
-            return image.convert("RGB")
-        return Image.fromarray(image).convert("RGB")
-
-    @staticmethod
-    def _to_pil_image(image) -> Image.Image:
-        if isinstance(image, Image.Image):
-            return image.convert("RGB")
-        if HAS_CV2:
-            return Image.fromarray(cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
-        return Image.fromarray(image).convert("RGB")
-
-    @staticmethod
-    def _to_cv_image(image):
-        if not HAS_CV2:
-            return image
-        if isinstance(image, Image.Image):
-            return cv2.cvtColor(np.array(image.convert("RGB")), cv2.COLOR_RGB2BGR)
-        return image
-
-    @staticmethod
-    def _find_exact_matches(screen: Image.Image, template: Image.Image) -> list:
-        screen = screen.convert("RGB")
-        template = template.convert("RGB")
-        screen_width, screen_height = screen.size
-        template_width, template_height = template.size
-
-        if template_width > screen_width or template_height > screen_height:
-            return []
-
-        template_bytes = template.tobytes()
-        screen_pixels = screen.load()
-        template_first_pixel = template.getpixel((0, 0))
-        matches = []
-
-        for y in range(screen_height - template_height + 1):
-            for x in range(screen_width - template_width + 1):
-                if screen_pixels[x, y] != template_first_pixel:
-                    continue
-                candidate = screen.crop(
-                    (x, y, x + template_width, y + template_height)
-                )
-                if candidate.tobytes() == template_bytes:
-                    matches.append((x, y, template_width, template_height))
-
-        return matches
-
-    # ------------------------------------------------------------------
-    # Screenshot
-    # ------------------------------------------------------------------
-
-    def screenshot(self, region: Optional[tuple] = None):
-        """Capture screen (or region) as numpy BGR array (or PIL if no cv2)."""
-        img = self._capture_pil(region)
-        if HAS_CV2:
-            return cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
-        return img
-
-    # ------------------------------------------------------------------
-    # Pixel color (cross-platform)
-    # ------------------------------------------------------------------
-
-    def get_pixel_color(self, x: int, y: int) -> tuple:
-        """Get RGB color at screen coordinates. Works on any OS."""
-        return self.screen_backend.get_pixel_color(x, y)
-
-    def color_matches(self, color1: tuple, color2: tuple,
-                      tolerance: Optional[int] = None) -> bool:
-        """Check if two RGB colors match within tolerance."""
-        tol = tolerance if tolerance is not None else self.color_tolerance
-        return color_matches(color1, color2, tol)
-
-    # ------------------------------------------------------------------
-    # Template matching
-    # ------------------------------------------------------------------
-
-    def capture_template(self, region: tuple):
-        """Capture a screen region as a template image."""
-        return self.screenshot(region)
-
-    def save_template(self, image, name: str, directory: str = "templates"):
-        """Save template image to disk."""
-        Path(directory).mkdir(parents=True, exist_ok=True)
-        path = Path(directory) / f"{name}.png"
-        if HAS_CV2:
-            cv2.imwrite(str(path), self._to_cv_image(image))
+def reading_order(matches: list[Match]) -> list[Match]:
+    """Sort from the top left, line by line, whatever the scores and small misalignments."""
+    lines: list[list[Match]] = []
+    for match in sorted(matches, key=lambda match: match.rect[1]):
+        if lines and match.rect[1] - lines[-1][0].rect[1] < match.rect[3] / 2:
+            lines[-1].append(match)
         else:
-            self._to_pil_image(image).save(str(path))
+            lines.append([match])
+    return [match for line in lines for match in sorted(line, key=lambda match: match.rect[0])]
 
-    def load_template(self, path: str):
-        """Load template image from disk with caching."""
-        if path in self._template_cache:
-            return self._template_cache[path]
-        if HAS_CV2:
-            tmpl = cv2.imread(path)
-            if tmpl is None:
-                raise FileNotFoundError(path)
-        else:
-            tmpl = Image.open(path).convert("RGB")
-        self._template_cache[path] = tmpl
-        return tmpl
 
-    def find_on_screen(self, template, confidence: float = 0.8,
-                       region: Optional[tuple] = None) -> Optional[tuple]:
-        """Find template on screen via OpenCV matchTemplate.
-
-        Returns (x, y, w, h) of best match, or None.
-        """
-        if HAS_CV2:
-            screen = self.screenshot(region)
-            template_image = self._to_cv_image(template)
-            result = cv2.matchTemplate(
-                screen, template_image, cv2.TM_CCOEFF_NORMED
-            )
-            _, max_val, _, max_loc = cv2.minMaxLoc(result)
-
-            if max_val >= confidence:
-                template_height, template_width = template_image.shape[:2]
-                x, y = max_loc
-                if region:
-                    x += region[0]
-                    y += region[1]
-                return (x, y, template_width, template_height)
-            return None
-
-        screen = self._capture_pil(region)
-        template_image = self._to_pil_image(template)
-        matches = self._find_exact_matches(screen, template_image)
-        if not matches:
-            return None
-
-        x, y, width, height = matches[0]
-        if region:
-            x += region[0]
-            y += region[1]
-        return (x, y, width, height)
-
-    def find_all_on_screen(self, template, confidence: float = 0.8,
-                           region: Optional[tuple] = None) -> list:
-        """Find all occurrences of template on screen."""
-        if HAS_CV2:
-            screen = self.screenshot(region)
-            template_image = self._to_cv_image(template)
-            result = cv2.matchTemplate(
-                screen, template_image, cv2.TM_CCOEFF_NORMED
-            )
-            locations = np.where(result >= confidence)
-
-            template_height, template_width = template_image.shape[:2]
-            matches = []
-            for pt in zip(*locations[::-1]):
-                x, y = int(pt[0]), int(pt[1])
-                if region:
-                    x += region[0]
-                    y += region[1]
-                matches.append((x, y, template_width, template_height))
-
-            return self._non_max_suppression(
-                matches, template_width, template_height
-            )
-
-        screen = self._capture_pil(region)
-        template_image = self._to_pil_image(template)
-        matches = self._find_exact_matches(screen, template_image)
-        if not region:
-            return matches
-
-        return [
-            (x + region[0], y + region[1], width, height)
-            for x, y, width, height in matches
-        ]
-
-    @staticmethod
-    def _non_max_suppression(boxes: list, w: int, h: int,
-                             overlap_thresh: float = 0.5) -> list:
-        """Remove overlapping bounding boxes."""
-        if not boxes:
-            return []
-        filtered = [boxes[0]]
-        for box in boxes[1:]:
-            overlap = any(
-                abs(box[0] - e[0]) < w * overlap_thresh and
-                abs(box[1] - e[1]) < h * overlap_thresh
-                for e in filtered
-            )
-            if not overlap:
-                filtered.append(box)
-        return filtered
-
-    # ------------------------------------------------------------------
-    # OCR
-    # ------------------------------------------------------------------
-
-    def read_text(self, region: tuple, preprocess: bool = True) -> str:
-        """Read text from a screen region using Tesseract OCR."""
-        if not HAS_TESSERACT:
-            return ""
-
-        img = self.screenshot(region)
-        if preprocess and HAS_CV2:
-            gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-            # Adaptive threshold for varied backgrounds
-            gray = cv2.threshold(gray, 0, 255,
-                                 cv2.THRESH_BINARY + cv2.THRESH_OTSU)[1]
-            img = gray
-
-        return pytesseract.image_to_string(img).strip()
-
-    def read_number(self, region: tuple) -> Optional[float]:
-        """Read a number from a screen region using OCR."""
-        text = self.read_text(region)
-        # Clean common OCR artifacts
-        cleaned = re.sub(r"[^0-9eE.+-]", "", text)
-        try:
-            return float(cleaned)
-        except (ValueError, TypeError):
-            return None
-
-    # ------------------------------------------------------------------
-    # Convenience helpers
-    # ------------------------------------------------------------------
-
-    def find_button_by_template(self, template_path: str,
-                                confidence: float = 0.8) -> Optional[tuple]:
-        """Find button center coordinates using template matching."""
-        tmpl = self.load_template(template_path)
-        result = self.find_on_screen(tmpl, confidence)
-        if result:
-            x, y, w, h = result
-            return (x + w // 2, y + h // 2)
+@cache
+def _opencv():
+    """The OpenCV matcher, loaded on first use because importing it is slow."""
+    try:
+        from . import matching
+    except ImportError:
         return None
+    return matching
 
-    def find_button_by_color(self, x: int, y: int, expected_color: tuple,
-                             tolerance: Optional[int] = None) -> bool:
-        """Check if button at coordinates has expected color."""
-        actual = self.get_pixel_color(x, y)
-        return self.color_matches(actual, expected_color, tolerance)
+
+def _match_exact(frame: Frame, template: Image.Image, area: Rect) -> list[Match]:
+    """Pixel-exact search for installs without OpenCV."""
+    x, y, width, height = area
+    region = frame.crop(area)
+    screen = region.tobytes()
+    stride, pattern_stride = width * 3, template.width * 3
+    pattern = template.tobytes()
+    first_row = pattern[:pattern_stride]
+    found: list[Match] = []
+    position = screen.find(first_row)
+    while position >= 0 and len(found) < 100:
+        top, column = divmod(position, stride)
+        if top > height - template.height:
+            break
+        if column % 3 == 0 and column + pattern_stride <= stride:
+            left = column // 3
+            box = (left, top, left + template.width, top + template.height)
+            if region.crop(box).tobytes() == pattern:
+                found.append(Match((x + left, y + top, *template.size), 1.0))
+        position = screen.find(first_row, position + 1)
+    return found or [Match((x, y, *template.size), 0.0)]
+
+
+# ----------------------------------------------------------------------
+# OCR
+# ----------------------------------------------------------------------
+
+
+def _tesseract():
+    try:
+        import pytesseract
+    except ImportError as exc:
+        raise OcrUnavailable("OCR needs pytesseract: install mousecoords[ocr].") from exc
+    return pytesseract
+
+
+def _prepare(image: Image.Image, scale: int) -> Image.Image:
+    """Dark text on light, enlarged: what Tesseract reads best."""
+    gray = ImageOps.autocontrast(ImageOps.grayscale(image))
+    if ImageStat.Stat(gray).median[0] < 128:
+        gray = ImageOps.invert(gray)
+    return gray.resize((gray.width * scale, gray.height * scale), Image.Resampling.LANCZOS)
+
+
+def _light_strokes(image: Image.Image, scale: int) -> Image.Image:
+    """Keep only thin light shapes, whatever they are on: white labels on colored buttons."""
+    return _strokes(ImageOps.grayscale(image), scale)
+
+
+def _dark_strokes(image: Image.Image, scale: int) -> Image.Image:
+    return _strokes(ImageOps.invert(ImageOps.grayscale(image)), scale)
+
+
+def _strokes(gray: Image.Image, scale: int) -> Image.Image:
+    opened = gray
+    for step in (ImageFilter.MinFilter(3), ImageFilter.MaxFilter(3)):
+        for _ in range(3):  # together 7 pixels wide: wider shapes survive and are subtracted
+            opened = opened.filter(step)
+    strokes = ImageOps.autocontrast(ImageOps.invert(ImageChops.subtract(gray, opened)), cutoff=(0.5, 0))
+    return strokes.resize((gray.width * scale, gray.height * scale), Image.Resampling.LANCZOS)
+
+
+def read_text(image: Image.Image) -> str:
+    """Read the text in an image."""
+    pytesseract = _tesseract()
+    scale = 3 if image.height < 80 else 2 if image.height < 400 else 1
+    prepared = ImageOps.expand(_prepare(image, scale), border=10, fill=255)
+    config = "--psm 7" if image.height < 50 else "--psm 6"
+    try:
+        return pytesseract.image_to_string(prepared, config=config).strip()
+    except pytesseract.TesseractNotFoundError as exc:
+        raise OcrUnavailable(_NO_PROGRAM) from exc
+
+
+def parse_number(text: str) -> float | None:
+    """The first number in a piece of text: ``Gold: 1,234`` gives 1234."""
+    found = _NUMBER.search(text)
+    return float(found.group().replace(",", "")) if found else None
+
+
+def find_text(frame: Frame, text: str, rect: Rect | None = None) -> list[Match]:
+    """Where a word or phrase is on the screen, ignoring case; the closest text when it is not.
+
+    Words must be equal, except for letters OCR cannot tell apart, like O and 0. Similar is
+    not good enough: "Uninstall" is close to "Install". An exact label scores 1, the same
+    words inside a longer line 0.96, and anything else its similarity.
+    """
+    area = frame.clip(rect)
+    if area[2] < 1 or area[3] < 1:
+        return []
+    if area not in frame.words:
+        frame.words[area] = _read_lines(frame.crop(area))
+    wanted = [_normalize(word) for word in text.split()]
+    found = [match for line in frame.words[area] if (match := _find_phrase(line, wanted))]
+    best = max((match.score for match in found), default=0.0)
+    if best < _INSIDE_LINE:
+        found = [match for match in found if match.score == best][:1]
+    matches: list[Match] = []
+    for match in found:  # the passes see the same text
+        if match.score == best and not any(_overlaps(match.rect, other.rect) for other in matches):
+            matches.append(match)
+    x, y = area[:2]
+    return reading_order([Match((x + m.rect[0], y + m.rect[1], *m.rect[2:]), m.score, m.text) for m in matches])
+
+
+_INSIDE_LINE = 0.96
+_LOOKALIKES = str.maketrans("01i|!", "ollll")
+
+
+def _normalize(word: str) -> str:
+    stripped = word.strip(".,:;…\"'()[]<>*•-_").casefold() or word
+    return stripped.translate(_LOOKALIKES)
+
+
+def _find_phrase(line: list[tuple[str, Rect]], wanted: list[str]) -> Match | None:
+    """The part of a line of words most like a phrase."""
+    seen = [_normalize(word) for word, _ in line]
+    phrase, best = " ".join(wanted), None
+    for start in range(max(1, len(line) - len(wanted) + 1)):
+        group = slice(start, start + len(wanted))
+        if seen[group] == wanted:
+            score = 1.0 if len(seen) == len(wanted) else _INSIDE_LINE
+        else:
+            score = min(0.94, SequenceMatcher(None, phrase, " ".join(seen[group])).ratio())
+        if best is None or score > best.score:
+            words = line[group]
+            left, top = min(rect[0] for _, rect in words), min(rect[1] for _, rect in words)
+            right = max(rect[0] + rect[2] for _, rect in words)
+            bottom = max(rect[1] + rect[3] for _, rect in words)
+            best = Match((left, top, right - left, bottom - top), score, " ".join(word for word, _ in words))
+    return best
+
+
+def _overlaps(first: Rect, second: Rect) -> bool:
+    return (
+        first[0] < second[0] + second[2]
+        and second[0] < first[0] + first[2]
+        and first[1] < second[1] + second[3]
+        and second[1] < first[1] + first[3]
+    )
+
+
+def _read_lines(image: Image.Image) -> list[list[tuple[str, Rect]]]:
+    """Every line of text in an image, as words and where they are.
+
+    Three passes at the same time, because each reads some text the others miss.
+    """
+    pytesseract = _tesseract()
+    scale = 2 if image.height > 150 else 3
+
+    def read(prepare) -> dict:
+        try:
+            prepared = prepare(image, scale)
+            return pytesseract.image_to_data(prepared, config="--psm 11", output_type=pytesseract.Output.DICT)
+        except pytesseract.TesseractNotFoundError as exc:
+            raise OcrUnavailable(_NO_PROGRAM) from exc
+
+    lines = []
+    with ThreadPoolExecutor(3) as pool:
+        for data in pool.map(read, (_light_strokes, _dark_strokes, _prepare)):
+            grouped: dict[tuple, list] = {}
+            for index, word in enumerate(data["text"]):
+                if word.strip():
+                    key = (data["block_num"][index], data["par_num"][index], data["line_num"][index])
+                    rect = tuple(data[side][index] // scale for side in ("left", "top", "width", "height"))
+                    grouped.setdefault(key, []).append((word, rect))
+            lines += grouped.values()
+    return lines

@@ -1,107 +1,118 @@
-"""Shared fixtures for mousecoords tests.
-
-All tests run headless (no display) by mocking pyautogui's X11 deps.
-This conftest intercepts Xlib.display.Display AND mouseinfo before
-pyautogui tries to connect, so tests work on any headless server/CI
-without xvfb-run.
-"""
+"""A desktop made of the demo game: rendered by Pillow, clicked through a fake mouse."""
 
 from __future__ import annotations
 
-import os
-import sys
-from unittest.mock import MagicMock
-
-# ---------- Headless guard ----------
-# pyautogui on Linux does two things at import time that need a display:
-#   1. mouseinfo tries Xlib.display.Display(DISPLAY)
-#   2. _pyautogui_x11 tries Xlib.display.Display(DISPLAY)
-# We mock both so tests collect without an X server.
-
-if "DISPLAY" not in os.environ:
-    os.environ["DISPLAY"] = ":0"
-
-# Mock Xlib.display.Display to avoid ConnectionRefusedError
-_mock_xlib_display = MagicMock()
-_mock_xlib = MagicMock()
-_mock_xlib.display.Display.return_value = _mock_xlib_display
-sys.modules.setdefault("Xlib", _mock_xlib)
-sys.modules.setdefault("Xlib.display", _mock_xlib.display)
-sys.modules.setdefault("Xlib.X", MagicMock())
-sys.modules.setdefault("Xlib.ext", MagicMock())
-sys.modules.setdefault("Xlib.ext.xtest", MagicMock())
-sys.modules.setdefault("Xlib.XK", MagicMock())
-sys.modules.setdefault("Xlib.protocol", MagicMock())
-sys.modules.setdefault("Xlib.protocol.event", MagicMock())
-
-# Mock mouseinfo (pyautogui dep that also hits X11)
-sys.modules.setdefault("mouseinfo", MagicMock())
-
-# ---------- Now safe to import ----------
 import pytest
-from unittest.mock import patch
-from pathlib import Path
+from PIL import Image
 
-from mousecoords.config import (
-    Profile, ButtonConfig, StateConfig, get_default_profile,
-)
+from mousecoords.config import parse_profile
+from mousecoords.demo import WINDOW_POSITION, WINDOW_SIZE, Game, button_at, render
+from mousecoords.screen import Frame
 
 
-@pytest.fixture
-def sample_profile():
-    """A minimal two-state profile for testing."""
-    return Profile(
-        name="test_game",
-        game="Test Game",
-        resolution=(1920, 1080),
-        poll_interval=0.1,
-        color_tolerance=5,
-        buttons=[
-            ButtonConfig("Attack", 100, 200, (255, 0, 0),
-                         cooldown=0.5, priority=True),
-            ButtonConfig("Heal", 300, 400, (0, 255, 0), cooldown=1.0),
-            ButtonConfig("Shield", 500, 600, (0, 0, 255), cooldown=2.0),
-        ],
-        states=[
-            StateConfig(
-                name="combat",
-                monitor_buttons=["Attack", "Heal", "Shield"],
-                transitions={"Shield": "defend"},
-                max_actions={"Attack": 5},
-            ),
-            StateConfig(
-                name="defend",
-                monitor_buttons=["Shield", "Heal"],
-                transitions={"Heal": "combat"},
-            ),
-        ],
-        ocr_regions={"health": (10, 20, 100, 30)},
+class FakeInput:
+    """Records what it is told to do."""
+
+    failsafe = True
+
+    class failsafe_error(Exception):
+        pass
+
+    def __init__(self):
+        self.calls = []
+
+    def position(self):
+        return (0, 0)
+
+    def move(self, x, y):
+        self.calls.append(("move", x, y))
+
+    def button(self, x, y, button, down):
+        self.calls.append(("button", x, y, button, "down" if down else "up"))
+
+    def click(self, x, y, button="left", clicks=1):
+        self.calls.append(("click", x, y, button, clicks))
+
+    def scroll(self, x, y, dx, dy):
+        self.calls.append(("scroll", x, y, dx, dy))
+
+    def check(self):
+        pass
+
+    def write(self, text):
+        self.calls.append(("write", text))
+
+    def key(self, name, down):
+        self.calls.append(("key", name, "down" if down else "up"))
+
+
+class DemoDesktop(FakeInput):
+    """The demo game on a simulated screen that reacts to clicks."""
+
+    def __init__(self, size=(1280, 1024), position=WINDOW_POSITION):
+        super().__init__()
+        self.game = Game()
+        self.position_on_screen = position
+        self.size = size
+        self.grabs = 0
+
+    def grab(self) -> Frame:
+        self.grabs += 1
+        image = Image.new("RGB", self.size, (72, 78, 88))
+        image.paste(render(self.game), self.position_on_screen)
+        return Frame(image)
+
+    def click(self, x, y, button="left", clicks=1):
+        super().click(x, y, button, clicks)
+        x, y = x - self.position_on_screen[0], y - self.position_on_screen[1]
+        if 0 <= x < WINDOW_SIZE[0] and 0 <= y < WINDOW_SIZE[1] and button_at(x, y):
+            self.game.click(button_at(x, y))
+
+
+class StillScreen:
+    """A screen that never changes, or shows a list of images in turn."""
+
+    def __init__(self, *images: Image.Image):
+        self.frames = [Frame(image) for image in images]
+        self.grabs = 0
+
+    def grab(self) -> Frame:
+        frame = self.frames[min(self.grabs, len(self.frames) - 1)]
+        self.grabs += 1
+        return frame
+
+
+def color_target(name, point=(10, 10), rgb=(255, 0, 0), **action):
+    return {
+        "name": name,
+        "selectors": [{"type": "color", "point": list(point), "rgb": list(rgb)}],
+        "action": {"cooldown": 0, **action},
+    }
+
+
+def make_profile(*targets, states=(), poll_interval=0.001, **extra):
+    return parse_profile(
+        {
+            "schema_version": 2,
+            "name": "test",
+            "runtime": {"poll_interval": poll_interval},
+            "targets": list(targets),
+            "states": list(states),
+            **extra,
+        }
     )
 
 
 @pytest.fixture
-def default_profile():
-    """The built-in Antimatter Dimensions profile."""
-    return get_default_profile()
+def desktop():
+    return DemoDesktop()
 
 
 @pytest.fixture
-def tmp_profile_dir(tmp_path):
-    """A temporary directory for profile I/O tests."""
-    return tmp_path / "profiles"
+def device():
+    return FakeInput()
 
 
 @pytest.fixture
-def mock_pyautogui():
-    """Mock pyautogui for headless testing."""
-    with patch("pyautogui.screenshot") as mock_ss, \
-         patch("pyautogui.position", return_value=(960, 540)), \
-         patch("pyautogui.click"), \
-         patch("pyautogui.moveTo"), \
-         patch("pyautogui.scroll"), \
-         patch("pyautogui.press"):
-        # Return a fake 1x1 image
-        fake_img = MagicMock()
-        fake_img.getpixel.return_value = (128, 64, 32, 255)
-        mock_ss.return_value = fake_img
-        yield mock_ss
+def red():
+    return StillScreen(Image.new("RGB", (100, 80), (255, 0, 0)))

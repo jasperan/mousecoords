@@ -1,196 +1,125 @@
-"""Rich terminal UI dashboard for mousecoords automation.
-
-Provides a live-updating terminal display with stats table, event log,
-button status indicators, and keyboard shortcut footer.
-"""
+"""A live dashboard for a run, drawn with Rich."""
 
 from __future__ import annotations
 
-from datetime import datetime
+import time
 from collections import deque
-from typing import Optional
 
-try:
-    from rich.console import Console
-    from rich.live import Live
-    from rich.table import Table
-    from rich.layout import Layout
-    from rich.panel import Panel
-    from rich.text import Text
-    from rich import box
-    HAS_RICH = True
-except ImportError:
-    HAS_RICH = False
+from rich import box
+from rich.console import Console, Group
+from rich.live import Live
+from rich.table import Table
+from rich.text import Text
 
+from .config import Profile
+from .runtime import Observer, RunResult, TargetStatus, format_duration
+from .terminal import clean, describe_action, format_value
 
-class LogEntry:
-    __slots__ = ("message", "level", "color", "timestamp")
-
-    def __init__(self, message: str, level: str = "INFO", color: str = "white"):
-        self.message = message
-        self.level = level
-        self.color = color
-        self.timestamp = datetime.now()
+LOG_LINES = 8
+_STATUS = {
+    "found": ("found", "bold green"),
+    "missing": ("not seen", "dim"),
+    "covered": ("covered", "red"),
+    "cooldown": ("cooldown", "yellow"),
+    "limit": ("limit reached", "magenta"),
+    "waiting": ("waiting", "dim"),
+}
 
 
-class Dashboard:
-    """Rich-based live terminal dashboard."""
+class Dashboard(Observer):
+    """Shows every watched target, how it was found, and what happened last."""
 
-    def __init__(self, title: str = "mousecoords", max_log: int = 20):
-        if not HAS_RICH:
-            raise RuntimeError("Rich is required for TUI. Install: pip install rich")
+    def __init__(self, console: Console | None = None, failsafe: bool = True):
+        self._console = console or Console()
+        self._failsafe = failsafe
+        self._log: deque[Text] = deque(maxlen=LOG_LINES)
+        self._statuses: dict[str, TargetStatus] = {}
+        self._watched: set[str] = set()
+        self._seen: dict[str, str] = {}  # last known detail, kept through cooldowns
+        self._state = ""
+        self._live = Live(console=self._console, auto_refresh=False, transient=False)
 
-        self.title = title
-        self.console = Console()
-        self.stats: dict = {}
-        self.state = "IDLE"
-        self.mode = ""
-        self.log_entries: deque = deque(maxlen=max_log)
-        self._live: Optional[Live] = None
-        self._running = False
-        self._buttons_status: dict[str, str] = {}
+    def started(self, profile: Profile, result: RunResult) -> None:
+        self._profile = profile
+        self._result = result
+        self._statuses = {target.name: TargetStatus(target.name, "waiting") for target in profile.targets}
+        self._live.start()
+        self._draw()
 
-    # ------------------------------------------------------------------
-    # Lifecycle
-    # ------------------------------------------------------------------
+    def looked(self, state: str, statuses: list[TargetStatus], result: RunResult) -> None:
+        self._state = state
+        self._watched = {status.name for status in statuses}
+        for status in statuses:
+            self._statuses[status.name] = status
+            if status.detection and status.detection.best:
+                best = status.detection.best
+                self._seen[status.name] = best.detail
+        self._draw()
 
-    def start(self) -> Live:
-        """Create and return a Rich Live context manager."""
-        self._running = True
-        self._live = Live(
-            self._render(),
-            console=self.console,
-            refresh_per_second=4,
-            screen=False,
-        )
-        return self._live
+    def acted(self, record, detection, frame) -> None:
+        self._add(describe_action(record), "cyan")
 
-    def stop(self):
-        self._running = False
+    def moved(self, before: str, after: str, trigger: str) -> None:
+        self._add(f"state {before} -> {after}", "yellow")
 
-    def refresh(self):
-        """Push an update to the live display."""
-        if self._live:
-            self._live.update(self._render())
+    def noted(self, level: str, message: str) -> None:
+        self._add(message, "bold red" if level == "error" else "yellow")
 
-    # ------------------------------------------------------------------
-    # Data setters
-    # ------------------------------------------------------------------
+    def finished(self, result: RunResult) -> None:
+        self._state = result.final_phase
+        self._draw()
+        self._live.stop()
 
-    def update_stats(self, stats: dict):
-        self.stats = stats
-        self.refresh()
+    def _add(self, message: str, style: str) -> None:
+        line = Text()
+        line.append(time.strftime("%H:%M:%S  "), style="dim")
+        line.append(clean(message), style=style)
+        self._log.append(line)
 
-    def set_state(self, state: str):
-        self.state = state
-        self.refresh()
+    def _draw(self) -> None:
+        self._live.update(self._render(), refresh=True)
 
-    def set_mode(self, mode: str):
-        self.mode = mode
+    def _render(self) -> Group:
+        result = self._result
+        header = Table.grid(expand=True)
+        header.add_column()
+        header.add_column(justify="right")
+        title = Text(clean(self._profile.title or self._profile.name), style="bold")
+        if result.dry_run:
+            title.append("  DRY RUN", style="bold yellow")
+        facts = Text()
+        clock = format_duration(result.elapsed)
+        for label, value in (("state", self._state), ("looks", result.cycle_count), ("time", clock)):
+            facts.append(f"  {label} ", style="dim")
+            facts.append(clean(value), style="bold")
+        header.add_row(title, facts)
 
-    def set_button_status(self, name: str, status: str):
-        """Set button status: 'ready', 'cooldown', 'disabled', 'active'."""
-        self._buttons_status[name] = status
+        targets = Table(box=box.SIMPLE_HEAD, expand=True, show_edge=False, header_style="dim")
+        targets.add_column("target", no_wrap=True)
+        targets.add_column("status", no_wrap=True, width=13)
+        targets.add_column("done", justify="right", width=5)
+        targets.add_column("last look", ratio=1, no_wrap=True, overflow="ellipsis")
+        for name, status in self._statuses.items():
+            watched = not self._watched or name in self._watched
+            word, style = _STATUS[status.status] if watched else ("not watched", "dim")
+            targets.add_row(
+                Text(clean(name), style="" if watched else "dim"),
+                Text(word, style=style),
+                str(status.count or "-"),
+                Text(clean(self._seen.get(name, "")), style="dim"),
+            )
 
-    # ------------------------------------------------------------------
-    # Logging
-    # ------------------------------------------------------------------
-
-    def log(self, message: str, level: str = "INFO", color: str = "white"):
-        self.log_entries.append(LogEntry(message, level, color))
-        self.refresh()
-
-    def log_info(self, msg: str):
-        self.log(msg, "INFO", "cyan")
-
-    def log_action(self, msg: str):
-        self.log(msg, "CLICK", "green")
-
-    def log_warning(self, msg: str):
-        self.log(msg, "WARN", "yellow")
-
-    def log_error(self, msg: str):
-        self.log(msg, "ERROR", "red")
-
-    def log_state(self, msg: str):
-        self.log(msg, "STATE", "magenta")
-
-    # ------------------------------------------------------------------
-    # Rendering
-    # ------------------------------------------------------------------
-
-    def _render(self) -> Panel:
-        layout = Layout()
-        layout.split_column(
-            Layout(name="header", size=3),
-            Layout(name="body"),
-            Layout(name="footer", size=3),
-        )
-        layout["body"].split_row(
-            Layout(name="stats", ratio=1),
-            Layout(name="log", ratio=2),
-        )
-
-        # --- Header ---
-        header = Text()
-        header.append(f" {self.title} ", style="bold white on blue")
-        header.append("  Mode: ", style="dim")
-        header.append(self.mode or "N/A", style="bold cyan")
-        header.append("  State: ", style="dim")
-        state_style = {
-            "FARMING": "bold green",
-            "CRUNCHING": "bold yellow",
-            "PAUSED": "bold red",
-            "IDLE": "dim",
-        }.get(self.state.upper(), "bold white")
-        header.append(self.state, style=state_style)
-        layout["header"].update(Panel(header, box=box.SIMPLE))
-
-        # --- Stats table ---
-        tbl = Table(
-            title="Statistics", box=box.ROUNDED,
-            title_style="bold cyan", border_style="cyan", expand=True,
-        )
-        tbl.add_column("Metric", style="bold")
-        tbl.add_column("Value", justify="right")
-        for key, val in self.stats.items():
-            tbl.add_row(key, str(val))
-
-        # Button status section
-        if self._buttons_status:
-            tbl.add_section()
-            tbl.add_row("[bold]Buttons[/bold]", "", style="dim")
-            status_icons = {
-                "ready": "[green]● READY[/green]",
-                "cooldown": "[yellow]○ COOLDOWN[/yellow]",
-                "disabled": "[red]✕ DISABLED[/red]",
-                "active": "[cyan]▶ ACTIVE[/cyan]",
-            }
-            for btn, status in self._buttons_status.items():
-                tbl.add_row(f"  {btn}", status_icons.get(status, status))
-
-        layout["stats"].update(Panel(tbl, border_style="cyan"))
-
-        # --- Event log ---
-        log_text = Text()
-        for entry in self.log_entries:
-            ts = entry.timestamp.strftime("%H:%M:%S")
-            log_text.append(f"[{ts}] ", style="dim")
-            log_text.append(f"[{entry.level}] ", style=f"bold {entry.color}")
-            log_text.append(f"{entry.message}\n", style=entry.color)
-        layout["log"].update(Panel(
-            log_text, title="[bold green]Event Log[/bold green]",
-            border_style="green", box=box.ROUNDED,
-        ))
-
-        # --- Footer ---
-        footer = Text()
-        footer.append(" Ctrl+C", style="bold yellow")
-        footer.append(" stop  ", style="dim")
-        layout["footer"].update(Panel(footer, box=box.SIMPLE))
-
-        return Panel(
-            layout,
-            title="[bold blue]mousecoords v2.0[/bold blue]",
-            border_style="blue", box=box.DOUBLE,
-        )
+        parts = [header, Text(), targets]
+        if result.ocr:
+            values = Text()
+            for name, value in result.ocr.items():
+                values.append(f"{clean(name)} ", style="dim")
+                values.append(f"{format_value(value)}  ", style="bold")
+            parts += [Text(), values]
+        if self._log:
+            parts += [Text(), *self._log]
+        hint = "Ctrl+C stops"
+        if self._failsafe and not result.dry_run:
+            hint += ", and so does pushing the mouse into a corner"
+        parts += [Text(), Text(hint, style="dim")]
+        return Group(*parts)

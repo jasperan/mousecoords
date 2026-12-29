@@ -1,63 +1,89 @@
-"""Minimal studio scaffolding helpers for profile-pack workflows."""
+"""Creating profile packs: a directory with a profile and the images it uses."""
 
 from __future__ import annotations
 
-from copy import deepcopy
-from dataclasses import dataclass
+import json
+import shutil
 from pathlib import Path
 
-from .config import Profile, resolve_profile_target, save_profile
+from .config import REFERENCE, TEMPLATES, Profile, load_profile, save_profile
+from .library import find_profile
+
+_STARTER = """\
+schema_version: 2
+name: {name}
+{app}runtime:
+  poll_interval: 0.5      # seconds between looks at the screen
+  color_tolerance: 8      # allowed difference per RGB channel
+  scale_mode: {scale_mode}
+  park_pointer: true      # move the pointer off a button after clicking, so it is not highlighted
+
+# What to look for. Get entries to paste here from:
+#   mousecoords coords -p {pack} --yaml          a pixel and its color
+#   mousecoords capture -p {pack} -n my_button   an image of a button
+targets:
+  - name: Example
+    selectors:            # tried in order, the first hit wins
+      - {{type: color, point: [100, 100], rgb: [255, 0, 0]}}
+    action: {{type: click, cooldown: 1.0}}
+
+# Optional: watch different targets at different times.
+# states:
+#   - name: working
+#     watch: [Example]
+#     transitions: {{Example: done}}
+#   - name: done
+#     watch: []           # nothing to watch: the run ends here
+"""
 
 
-@dataclass
-class StudioProject:
-    """Created studio scaffold paths and provenance."""
-
-    output_dir: Path
-    profile_path: Path
-    source: str
-
-
-def _blank_profile(name: str) -> Profile:
-    """Create a minimal blank profile-pack starting point."""
-    return Profile(name=name)
-
-
-def create_studio_project(
-    output_dir: str | Path,
+def create_pack(
+    directory: str | Path,
     *,
     name: str | None = None,
-    from_profile: str | None = None,
+    source: str | None = None,
+    screen_size: tuple[int, int] | None = None,
     force: bool = False,
-) -> StudioProject:
-    """Create a profile-pack scaffold for the next generation workflow."""
-    output_path = Path(output_dir)
-    profile_path = output_path / "profile.yaml"
+) -> Profile:
+    """Create a pack from the starter template, or copy another profile with its images."""
+    directory = Path(directory)
+    if directory.is_file():
+        raise FileExistsError(f"'{directory}' is a file.")
+    if directory.exists() and any(directory.iterdir()) and not force:
+        raise FileExistsError(f"'{directory}' already exists and is not empty. Use --force to write into it.")
 
-    if output_path.exists():
-        existing = [child for child in output_path.iterdir()]
-        if existing and not force:
-            raise FileExistsError(
-                f"Directory '{output_path}' already exists and is not empty. Use --force to continue."
-            )
-    else:
-        output_path.mkdir(parents=True, exist_ok=True)
+    original = find_profile(source) if source else None
+    path = directory / "profile.yaml"
+    for relative in (TEMPLATES, "assets/reference"):
+        (directory / relative).mkdir(parents=True, exist_ok=True)
 
-    if from_profile:
-        base_profile, _, source = resolve_profile_target(from_profile)
-        profile = deepcopy(base_profile)
-    else:
-        source = "blank profile"
-        profile = _blank_profile(name or output_path.name)
+    if original is None:
+        app = ""
+        if screen_size:
+            size = f"[{screen_size[0]}, {screen_size[1]}]"
+            app = f"app:\n  base_resolution: {size}  # the screen size your coordinates are for\n"
+        starter = _STARTER.format(
+            pack=directory,
+            name=json.dumps(name or directory.resolve().name),
+            app=app,
+            scale_mode="screen" if screen_size else "none",
+        )
+        path.write_text(starter, encoding="utf-8")
+        return load_profile(path)
 
-    profile.name = name or profile.name or output_path.name
+    _copy_assets(original, directory)
+    original.name = name or original.name
+    save_profile(original, path)
+    return load_profile(path)
 
-    save_profile(profile, str(profile_path))
 
-    for relative in ("assets/templates", "assets/reference"):
-        directory = output_path / relative
-        directory.mkdir(parents=True, exist_ok=True)
-        keep = directory / ".gitkeep"
-        keep.touch(exist_ok=True)
-
-    return StudioProject(output_dir=output_path, profile_path=profile_path, source=source)
+def _copy_assets(profile: Profile, directory: Path) -> None:
+    """Copy the images a profile uses, keeping their paths relative to it."""
+    paths = [selector.path for target in profile.targets for selector in target.selectors if selector.path]
+    for reference in filter(None, [*paths, profile.reference or REFERENCE]):
+        source = profile.resolve_asset(reference)
+        destination = directory / reference
+        inside = destination.resolve().is_relative_to(directory.resolve())
+        if source and inside and source.resolve() != destination.resolve():
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(source, destination)
