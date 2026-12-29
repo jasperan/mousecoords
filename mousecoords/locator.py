@@ -38,6 +38,10 @@ class Placement:
         width, height = self.length(rect[2:])
         return (*self.point(rect[:2]), max(1, width), max(1, height))
 
+    def to_profile(self, point: Point) -> Point:
+        """A place on the screen in the profile's coordinates."""
+        return (round((point[0] - self.left) / self.scale_x), round((point[1] - self.top) / self.scale_y))
+
     @property
     def resizes(self) -> bool:
         return abs(self.scale_x - 1) > 0.005 or abs(self.scale_y - 1) > 0.005
@@ -66,12 +70,12 @@ class Attempt:
     score: float | None = None
     point: Point | None = None  # where a click would land
     bounds: Rect | None = None  # the matched area
-    actual: tuple | None = None  # colour selectors: what is there now
+    actual: tuple | None = None  # color selectors: what is there now
 
 
 @dataclass
 class Detection:
-    """The outcome for a target: the first selector that hit, or the closest miss."""
+    """The outcome for a target: the first selector that hit, or how the preferred one missed."""
 
     target: Target
     attempts: list[Attempt] = field(default_factory=list)
@@ -83,7 +87,7 @@ class Detection:
     @property
     def best(self) -> Attempt | None:
         hit = next((attempt for attempt in self.attempts if attempt.found), None)
-        return hit or max(self.attempts, key=lambda attempt: attempt.score or 0, default=None)
+        return hit or next(iter(self.attempts), None)
 
     @property
     def point(self) -> Point | None:

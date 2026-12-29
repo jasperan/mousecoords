@@ -12,14 +12,14 @@ _MAX_CANDIDATES = 60
 def match(region, template: Image.Image) -> tuple[int, int, float]:
     """The best place for a template in a BGR array: left, top and a score from 0 to 1.
 
-    The score is OpenCV's normalised correlation lowered by the colour difference.
-    Correlation alone ignores brightness and hue, so a greyed-out button would score
+    The score is OpenCV's normalised correlation lowered by the color difference.
+    Correlation alone ignores brightness and hue, so a grayed-out button would score
     like the enabled one.
     """
     pattern = np.asarray(template)[:, :, ::-1].copy()
     if pattern.std(axis=(0, 1)).max() < 1:
-        # Correlation is undefined for a flat colour (OpenCV reports a perfect match
-        # everywhere), so compare the colours themselves.
+        # Correlation is undefined for a flat color (OpenCV reports a perfect match
+        # everywhere), so compare the colors themselves.
         squares = cv2.matchTemplate(region, pattern, cv2.TM_SQDIFF)
         value, _, (left, top), _ = cv2.minMaxLoc(squares)
         return left, top, _color_factor((max(value, 0) / pattern.size) ** 0.5)
@@ -27,10 +27,10 @@ def match(region, template: Image.Image) -> tuple[int, int, float]:
 
 
 def _match_pattern(region, pattern) -> tuple[int, int, float]:
-    """Look for candidates in grey at half size, then score those in full colour.
+    """Look for candidates in gray at half size, then score those in full color.
 
-    About 20 times faster than a full colour search on a whole screen. When there are too
-    many candidates to be sure, or the pattern has little contrast in grey, search in full.
+    About 20 times faster than a full color search on a whole screen. When there are too
+    many candidates to be sure, or the pattern has little contrast in gray, search in full.
     """
     gray = cv2.cvtColor(pattern, cv2.COLOR_BGR2GRAY)
     if gray.std() < 8:
@@ -49,7 +49,7 @@ def _match_pattern(region, pattern) -> tuple[int, int, float]:
 
 
 def _search(region, pattern, coarse_region, coarse_pattern, step):
-    """Score the peaks of a correlation map in full colour. Returns a score of -1 when there are too many."""
+    """Score the peaks of a correlation map in full color. Returns a score of -1 when there are too many."""
     height, width = pattern.shape[:2]
     scores = cv2.matchTemplate(coarse_region, coarse_pattern, cv2.TM_CCOEFF_NORMED)
     scores[~np.isfinite(scores)] = -1
@@ -59,7 +59,7 @@ def _search(region, pattern, coarse_region, coarse_pattern, step):
     count = 0
     while True:
         _, peak, _, (column, row) = cv2.minMaxLoc(scores)
-        # A colour score is never above its peak in a colour map; a grey map is only a hint.
+        # A color score is never above its peak in a color map; a gray map is only a hint.
         if peak <= (best[2] if exact else 0.5) and count:
             return best
         if not exact and count >= _MAX_CANDIDATES:

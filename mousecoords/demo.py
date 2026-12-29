@@ -1,7 +1,7 @@
 """Demo Lab: a tiny game that the built-in ``desktop_demo`` profile can win.
 
 Harvest gives energy. Five energy light up Boost, which raises the yield. The third boost
-lights up Reset, and Reset ends the game. The buttons change colour when they become
+lights up Reset, and Reset ends the game. The buttons change color when they become
 usable, so a run only succeeds when the automation really reads the screen.
 """
 
@@ -27,7 +27,7 @@ WINDOW_TITLE = "mousecoords Demo Lab"
 WINDOW_SIZE = (420, 300)
 WINDOW_POSITION = (120, 120)
 BUTTONS = {
-    # name: (left, top, right, bottom), colour when usable
+    # name: (left, top, right, bottom), color when usable
     "Harvest": ((30, 150, 140, 220), "#dc4646"),
     "Boost": ((155, 150, 265, 220), "#46aa46"),
     "Reset": ((280, 150, 390, 220), "#4678dc"),

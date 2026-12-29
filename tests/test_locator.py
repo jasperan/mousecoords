@@ -43,8 +43,10 @@ def test_a_resized_window_scales_coordinates():
         app={"window": {"title": "App"}, "base_resolution": [50, 50]},
         runtime={"scale_mode": "window"},
     )
-    [detection] = locate(profile, dot((400, 300), (120, 240)), [WindowInfo("App", (100, 200, 100, 100))])
+    windows = [WindowInfo("App", (100, 200, 100, 100))]
+    [detection] = locate(profile, dot((400, 300), (120, 240)), windows)
     assert detection.found
+    assert place(profile, (400, 300), windows).to_profile((120, 240)) == (10, 20)
 
 
 def test_templates_are_resized_with_the_screen(tmp_path):

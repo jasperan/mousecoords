@@ -6,7 +6,7 @@ import json
 import shutil
 from pathlib import Path
 
-from .config import Profile, load_profile, save_profile
+from .config import REFERENCE, TEMPLATES, Profile, load_profile, save_profile
 from .library import find_profile
 
 _STARTER = """\
@@ -18,8 +18,8 @@ name: {name}
   scale_mode: {scale_mode}
 
 # What to look for. Get entries to paste here from:
-#   mousecoords coords --yaml              a pixel and its colour
-#   mousecoords capture -n my_button       an image of a button
+#   mousecoords coords -p {pack} --yaml          a pixel and its color
+#   mousecoords capture -p {pack} -n my_button   an image of a button
 targets:
   - name: Example
     selectors:            # tried in order, the first hit wins
@@ -53,7 +53,7 @@ def create_pack(
 
     original = find_profile(source) if source else None
     path = directory / "profile.yaml"
-    for relative in ("assets/templates", "assets/reference"):
+    for relative in (TEMPLATES, "assets/reference"):
         (directory / relative).mkdir(parents=True, exist_ok=True)
 
     if original is None:
@@ -62,7 +62,10 @@ def create_pack(
             size = f"[{screen_size[0]}, {screen_size[1]}]"
             app = f"app:\n  base_resolution: {size}  # the screen size your coordinates are for\n"
         starter = _STARTER.format(
-            name=json.dumps(name or directory.resolve().name), app=app, scale_mode="screen" if screen_size else "none"
+            pack=directory,
+            name=json.dumps(name or directory.resolve().name),
+            app=app,
+            scale_mode="screen" if screen_size else "none",
         )
         path.write_text(starter, encoding="utf-8")
         return load_profile(path)
@@ -76,7 +79,7 @@ def create_pack(
 def _copy_assets(profile: Profile, directory: Path) -> None:
     """Copy the images a profile uses, keeping their paths relative to it."""
     paths = [selector.path for target in profile.targets for selector in target.selectors if selector.path]
-    for reference in filter(None, [*paths, profile.reference]):
+    for reference in filter(None, [*paths, profile.reference or REFERENCE]):
         source = profile.resolve_asset(reference)
         destination = directory / reference
         inside = destination.resolve().is_relative_to(directory.resolve())

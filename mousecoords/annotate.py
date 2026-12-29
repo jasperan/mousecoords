@@ -26,7 +26,7 @@ def annotate(frame: Frame, detections: list[Detection], regions: dict[str, Rect]
         if best.selector.type != "color":
             label += f" {best.score:.2f}"
         elif not detection.found:
-            label += " wrong colour"
+            label += " wrong color"
         canvas.box(rect, FOUND if detection.found else MISSING, label)
         if detection.found:
             canvas.cross(best.point, FOUND)

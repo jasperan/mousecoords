@@ -3,7 +3,7 @@
 Two file formats load into the same model:
 
 * ``schema_version: 2`` (documented): ``targets`` with an ordered list of selectors.
-* the original format: ``buttons`` with one pixel colour or one template each.
+* the original format: ``buttons`` with one pixel color or one template each.
 
 Loading is strict about structure (unknown keys, missing keys, wrong containers) and
 reports the offending path. Value checks live in :mod:`mousecoords.validation`.
@@ -19,6 +19,8 @@ from typing import Any
 import yaml
 
 from .errors import ProfileError
+
+TEMPLATES, REFERENCE = "assets/templates", "assets/reference/screen.png"  # inside a pack
 
 DEFAULT_CONFIDENCE = 0.8
 DEFAULT_TOLERANCE = 3
@@ -121,8 +123,12 @@ class Profile:
     def source(self) -> str:
         return str(self.path) if self.path else "in memory"
 
-    def target(self, name: str) -> Target | None:
-        return next((target for target in self.targets if target.name == name), None)
+    @property
+    def reference_path(self) -> Path | None:
+        """The reference screenshot: the one the profile names, or the usual place in a pack."""
+        if self.reference:
+            return self.resolve_asset(self.reference)
+        return self.resolve_asset(REFERENCE) if self.path else None
 
     def resolve_asset(self, reference: str) -> Path | None:
         """Find an asset next to the profile, then in the working directory."""

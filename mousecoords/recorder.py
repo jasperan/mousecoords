@@ -66,7 +66,7 @@ class Event:
     pressed: bool | None = None
     dx: int | None = None
     dy: int | None = None
-    # Wait for a pixel to have this colour before going on.
+    # Wait for a pixel to have this color before going on.
     check_color: tuple | None = None
     color_tolerance: int | None = None
     timeout: float | None = None
@@ -305,7 +305,7 @@ class Player:
             self.skipped_keys[name] = str(exc)
 
     def _wait_for_color(self, event: Event) -> float:
-        """Block until the pixel has the colour. Returns how long that took."""
+        """Block until the pixel has the color. Returns how long that took."""
         started = time.monotonic()
         timeout = 10.0 if event.timeout is None else event.timeout
         tolerance = 3 if event.color_tolerance is None else event.color_tolerance

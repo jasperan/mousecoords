@@ -14,7 +14,7 @@ from pathlib import Path
 from threading import Event
 
 from . import __version__
-from .config import Selector, Window, selector_to_data, to_yaml
+from .config import REFERENCE, TEMPLATES, Selector, selector_to_data, to_yaml
 from .errors import CaptureError, ExpectedError, ProfileError
 from .library import DEFAULT_PROFILE, find_profile, list_profiles, user_profiles_dir
 from .terminal import clean, paint, print_error, print_issues, print_json
@@ -291,10 +291,15 @@ def cmd_profile_inspect(args) -> int:
     profile = _checked_profile(_target(args))
     image = args.image
     if args.reference:
-        if not profile.reference:
-            raise ExpectedError(f"Profile '{profile.name}' has no assets.reference screenshot.")
-        image = str(profile.resolve_asset(profile.reference))
+        if profile.reference_path is None:
+            raise ExpectedError(
+                f"Profile '{profile.name}' has no reference screenshot.",
+                "Save what is on the screen now with: --save-reference",
+            )
+        image = str(profile.reference_path)
     frame = _screen(image).grab()
+    if args.save_reference:
+        image = str(_save_reference(profile, frame))
     placement = _placement(profile, frame)
     detections = Locator(profile, args.confidence).locate_all(frame, placement)
     readings = read_regions(profile.regions, frame, placement) if args.ocr else {}
@@ -324,6 +329,13 @@ def cmd_profile_inspect(args) -> int:
         if args.annotate:
             print(f"\nAnnotated screenshot: {args.annotate}")
     return 1 if args.require_all and found < len(detections) else 0
+
+
+def _save_reference(profile, frame) -> Path:
+    path = profile.path.parent / (profile.reference or REFERENCE)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    frame.image.save(path)
+    return path
 
 
 def _inspection(profile, image, detections, readings, args) -> dict:
@@ -376,20 +388,20 @@ def _inspection(profile, image, detections, readings, args) -> dict:
 
 def cmd_coords(args) -> int:
     from .inputs import LiveInput, key_reader
-    from .windows import find_window
 
+    profile = _checked_profile(args.profile) if args.profile else None
     device, screen = LiveInput(), _screen()
     count = 0
 
     def show() -> None:
         nonlocal count
         point = device.position()
-        rgb = screen.grab().pixel(point)
+        frame = screen.grab()
+        rgb = frame.pixel(point)
         if rgb is None:
             raise ExpectedError(f"The mouse is at {point}, outside the captured screen.")
-        if args.window:
-            window = find_window(Window(args.window, "contains"))
-            point = (point[0] - window.rect[0], point[1] - window.rect[1])
+        if profile:
+            point = _placement(profile, frame).to_profile(point)
         count += 1
         if args.json:
             import json
@@ -423,13 +435,18 @@ def _print_target(name: str, selector: Selector) -> None:
 def cmd_capture(args) -> int:
     frame, rect = _area(args)
     name = args.name or f"button_{rect[0]}_{rect[1]}"
-    path = Path(args.output or "templates") / f"{name}.png"
+    if args.profile:
+        directory, reference = find_profile(args.profile).path.parent / TEMPLATES, f"{TEMPLATES}/{name}.png"
+    else:
+        directory = Path(args.output or "templates")
+        reference = (directory / f"{name}.png").as_posix()
+    path = directory / f"{name}.png"
     if path.exists() and not args.force:
         raise ExpectedError(f"'{path}' already exists. Use --force to replace it.")
     path.parent.mkdir(parents=True, exist_ok=True)
     frame.crop(rect).save(path)
     print(f"Saved {path} ({rect[2]}x{rect[3]})\n", file=sys.stderr)
-    _print_target(name, Selector(type="template", path=path.as_posix()))
+    _print_target(name, Selector(type="template", path=reference))
     return 0
 
 
@@ -726,6 +743,7 @@ def build_parser() -> argparse.ArgumentParser:
     source = sub.add_mutually_exclusive_group()
     source.add_argument("--image", metavar="FILE", help="look at a saved screenshot; needs no desktop")
     source.add_argument("--reference", action="store_true", help="look at the profile's own reference screenshot")
+    source.add_argument("--save-reference", action="store_true", help="keep this look as the reference screenshot")
     sub.add_argument("--annotate", metavar="FILE", help="save the screenshot with every target marked")
     sub.add_argument("--ocr", action="store_true", help="read the text regions too")
     sub.add_argument("--confidence", type=_fraction, metavar="0-1", help="use this instead of the profile's values")
@@ -740,15 +758,17 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_argument("--force", action="store_true", help="write into an existing directory")
 
     # Reading the screen
-    sub = add(commands, "coords", cmd_coords, "read positions and colours under the mouse")
+    sub = add(commands, "coords", cmd_coords, "read positions and colors under the mouse")
     sub.add_argument("--once", action="store_true", help="read the current position and exit")
-    sub.add_argument("--window", metavar="TITLE", help="measure from the corner of the window with this title")
+    sub.add_argument("-p", "--profile", help="give coordinates the way this profile counts them (window, scale)")
     style = sub.add_mutually_exclusive_group()
     style.add_argument("--yaml", action="store_true", help="print targets to paste into a profile")
     json_flag(style, "print one JSON object per line")
     sub = add(commands, "capture", cmd_capture, "save an image of a button to look for")
     sub.add_argument("-n", "--name", help="file name without .png")
-    sub.add_argument("-o", "--output", metavar="DIR", help="directory (default: templates)")
+    where = sub.add_mutually_exclusive_group()
+    where.add_argument("-p", "--profile", help="save into this profile's assets/templates")
+    where.add_argument("-o", "--output", metavar="DIR", help="directory (default: templates)")
     sub.add_argument("--force", action="store_true", help="replace an existing file")
     area_flags(sub)
     sub = add(commands, "ocr", cmd_ocr, "read text from a part of the screen")
@@ -759,7 +779,7 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_argument("-y", type=int, help="pixel to watch")
     sub.add_argument("--region", type=_rect_type, metavar="X,Y,W,H", help="area to watch")
     sub.add_argument("--pick", action="store_true", help="choose the pixel with the mouse")
-    sub.add_argument("-t", "--threshold", type=_positive, default=10.0, help="colour distance to report (default: 10)")
+    sub.add_argument("-t", "--threshold", type=_positive, default=10.0, help="color distance to report (default: 10)")
     sub.add_argument("-i", "--interval", type=_positive, default=0.5, metavar="SECONDS", help="default: 0.5")
     sub.add_argument("-d", "--duration", type=float, default=0, metavar="SECONDS", help="default: 0, no limit")
     sub.add_argument("--once", action="store_true", help="exit with 0 at the first change, 1 if there was none")

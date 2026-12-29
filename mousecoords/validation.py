@@ -164,7 +164,7 @@ def _check_selector(result: ValidationResult, profile: Profile, selector: Select
         if not _integers(selector.point, 2):
             result.error("invalid_button_coordinates", f"{where}: the point must be two integers [x, y].")
         if not (_integers(selector.rgb, 3) and all(0 <= value <= 255 for value in selector.rgb)):
-            result.error("invalid_button_color", f"{where}: the colour must be three integers from 0 to 255.")
+            result.error("invalid_button_color", f"{where}: the color must be three integers from 0 to 255.")
         if selector.tolerance is not None and not _number(selector.tolerance, 0, 255):
             result.error("invalid_color_tolerance", f"{where}: tolerance must be between 0 and 255.")
         return

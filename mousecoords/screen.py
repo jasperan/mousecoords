@@ -27,7 +27,7 @@ class Frame:
         return self.image.size
 
     def pixel(self, point: Point) -> Color | None:
-        """The colour at a point, or None when it is off screen."""
+        """The color at a point, or None when it is off screen."""
         x, y = point
         if not (0 <= x < self.image.width and 0 <= y < self.image.height):
             return None

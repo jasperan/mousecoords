@@ -90,6 +90,19 @@ def test_create_edit_inspect(workspace, run_json, capsys):
     assert path.read_text().endswith("# my work\n")
 
 
+def test_authoring_a_pack_from_a_screenshot(workspace, run_json, capsys):
+    assert main(["profile", "create", "mine"]) == 0
+    assert main(["profile", "inspect", "mine", "--reference"]) == 1  # none yet
+    capsys.readouterr()
+    assert main(["capture", "-p", "mine", "-n", "bolt", "--image", REFERENCE, "--region", "310,276,40,44"]) == 0
+    path = workspace / "profiles/mine/profile.yaml"
+    path.write_text("schema_version: 2\nname: mine\ntargets:\n" + capsys.readouterr().out)
+    Image.open(REFERENCE).save(workspace / "profiles/mine/assets/reference/screen.png")
+    payload = run_json("profile", "inspect", "mine", "--reference")
+    assert payload["ok"]
+    assert payload["buttons"][0]["template"] == "assets/templates/bolt.png"
+
+
 @pytest.mark.parametrize("name", ["../escape", "a/b", ".."])
 def test_create_stays_in_the_profiles_directory(name):
     assert main(["profile", "create", name]) == 1

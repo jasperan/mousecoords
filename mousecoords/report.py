@@ -97,7 +97,7 @@ class Report(Observer):
                 '<h2>Targets</h2><table><tr><th>Target<th>Found by<th class="n">Lowest score<th class="n">Times</tr>'
             )
             for name, seen in self._found_by.items():
-                low = f"{seen['low']:.2f}" if seen["low"] is not None else "pixel colour"
+                low = f"{seen['low']:.2f}" if seen["low"] is not None else "pixel color"
                 parts.append(
                     f"<tr><td>{_text(name)}<td>{', '.join(seen['detectors'])}"
                     f'<td class="n">{low}<td class="n">{seen["count"]}</tr>'

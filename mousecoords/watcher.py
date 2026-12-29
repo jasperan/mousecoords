@@ -15,7 +15,7 @@ from .screen import Rect, Screen
 
 @dataclass(frozen=True)
 class Change:
-    """A difference larger than the threshold. Colours are averages over the area."""
+    """A difference larger than the threshold. Colors are averages over the area."""
 
     before: tuple[int, int, int]
     after: tuple[int, int, int]
@@ -28,7 +28,7 @@ def _average(image) -> tuple[int, int, int]:
 
 
 def difference(first, second) -> float:
-    """Euclidean colour distance; the root mean square over all pixels for an area."""
+    """Euclidean color distance; the root mean square over all pixels for an area."""
     stat = ImageStat.Stat(ImageChops.difference(first, second))
     return sum(value**2 for value in stat.rms) ** 0.5
 

@@ -1,4 +1,4 @@
-"""Printing: colour when it helps, plain text when piped, and no escape codes from files."""
+"""Printing: color when it helps, plain text when piped, and no escape codes from files."""
 
 from __future__ import annotations
 
@@ -28,6 +28,10 @@ def use_color(stream=None) -> bool:
     return stream.isatty() and os.environ.get("TERM") != "dumb"
 
 
+def plural(count: int, noun: str) -> str:
+    return f"{count} {noun}{'' if count == 1 else 's'}"
+
+
 def paint(text: object, *styles: str, stream=None) -> str:
     text = clean(text)
     if not use_color(stream):
@@ -36,7 +40,7 @@ def paint(text: object, *styles: str, stream=None) -> str:
 
 
 def swatch(rgb: tuple) -> str:
-    """A small block in the given colour, on terminals that show colour."""
+    """A small block in the given color, on terminals that show color."""
     if not use_color():
         return ""
     return f"\x1b[48;2;{rgb[0]};{rgb[1]};{rgb[2]}m    \x1b[0m"
@@ -102,7 +106,7 @@ class PlainOutput(Observer):
 
     def started(self, profile: Profile, result: RunResult) -> None:
         mode = "dry run, nothing will be clicked" if result.dry_run else "live"
-        self._line("start", f"{profile.name}: {len(profile.targets)} targets, {mode}")
+        self._line("start", f"{profile.name}: {plural(len(profile.targets), 'target')}, {mode}")
         if self._failsafe and not result.dry_run:
             self._line("info", "Ctrl+C stops. So does pushing the mouse into a corner of the screen.")
 
@@ -134,8 +138,8 @@ def format_value(value: object) -> str:
 def print_summary(result: RunResult, brief: bool = False) -> None:
     """How the run ended. The brief form skips what a dashboard has just shown."""
     outcome = paint(STOP_REASONS[result.stop_reason], "green" if result.ok else "red", "bold")
-    acted = f"{len(result.actions)} detected, 0 executed" if result.dry_run else f"{result.total} actions"
-    looks = f"{result.cycle_count} looks in {result.elapsed:.1f}s"
+    acted = f"{len(result.actions)} detected, 0 executed" if result.dry_run else plural(result.total, "action")
+    looks = f"{plural(result.cycle_count, 'look')} in {result.elapsed:.1f}s"
     print(f"\n{outcome}  {acted}, {looks}, state {clean(result.final_phase)}")
     if brief:
         return

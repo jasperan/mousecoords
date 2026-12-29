@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import time
 from collections import deque
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass, field
 from threading import Event
 from typing import Any
@@ -162,7 +163,14 @@ class _RegionReader:
             self._due = time.monotonic() + OCR_INTERVAL
             self._pending = self._pool.submit(read_regions, self._regions, frame, placement)
 
-    def close(self) -> None:
+    def close(self, screen: Screen, profile: Profile) -> None:
+        """Read once more, so that the result has the text as the run left it."""
+        if self._pending:
+            wait([self._pending])
+        self._due = 0.0
+        with contextlib.suppress(ExpectedError, OSError):  # the run is over, keep the values it has
+            frame = screen.grab()
+            self.offer(frame, place(profile, frame.size))
         self._pool.shutdown(wait=True)
         self._collect()
 
@@ -322,7 +330,7 @@ def run_session(
         notify.noted("error", message)
     finally:
         if reader:
-            reader.close()
+            reader.close(screen, profile)
             result.ocr = dict(reader.values)
         result.ended_at = time.time()
         result.final_phase = machine.state

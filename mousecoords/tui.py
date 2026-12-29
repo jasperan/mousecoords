@@ -108,7 +108,7 @@ class Dashboard(Observer):
                 Text(clean(self._seen.get(name, "")), style="dim"),
             )
 
-        parts = [header, targets]
+        parts = [header, Text(), targets]
         if result.ocr:
             values = Text()
             for name, value in result.ocr.items():

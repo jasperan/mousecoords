@@ -105,7 +105,7 @@ def _prepare(image: Image.Image, scale: int) -> Image.Image:
 
 
 def _light_strokes(image: Image.Image, scale: int) -> Image.Image:
-    """Keep only thin light shapes, whatever they are on: white labels on coloured buttons."""
+    """Keep only thin light shapes, whatever they are on: white labels on colored buttons."""
     return _strokes(ImageOps.grayscale(image), scale)
 
 
