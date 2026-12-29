@@ -10,7 +10,6 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 from functools import cache
 from pathlib import Path
-from weakref import WeakKeyDictionary
 
 from PIL import Image, ImageChops, ImageFilter, ImageOps, ImageStat
 
@@ -113,12 +112,12 @@ def _tesseract():
     return pytesseract
 
 
-def _prepare(image: Image.Image, scale: float) -> Image.Image:
+def _prepare(image: Image.Image, scale: int) -> Image.Image:
     """Dark text on light, enlarged: what Tesseract reads best."""
     gray = ImageOps.autocontrast(ImageOps.grayscale(image))
     if ImageStat.Stat(gray).median[0] < 128:
         gray = ImageOps.invert(gray)
-    return gray.resize((round(gray.width * scale), round(gray.height * scale)), Image.Resampling.LANCZOS)
+    return gray.resize((gray.width * scale, gray.height * scale), Image.Resampling.LANCZOS)
 
 
 def _light_strokes(image: Image.Image, scale: int) -> Image.Image:
@@ -176,23 +175,11 @@ def find_text(frame: Frame, text: str, rect: Rect | None = None) -> list[Match]:
     area = frame.clip(rect)
     if area[2] < 1 or area[3] < 1:
         return []
-    managed = _OCR_FRAMES.setdefault(frame, set())
     if area not in frame.words:
         frame.words[area] = _read_lines(frame.crop(area))
-        managed.add(area)
     wanted = [_normalize(word) for word in text.split()]
-    found, best = _find_matches(frame.words[area], wanted)
-    if best < _INSIDE_LINE and area in managed:
-        # The first two passes read most screens; the third only matters when the phrase
-        # was not found, so pay for it then instead of on every look.
-        previous = frame.words[area]
-        lines = _read_lines(frame.crop(area), (_dark_strokes,))
-        if lines is not previous:
-            # The cache evicted the earlier passes: read the whole image again.
-            lines = _read_lines(frame.crop(area), (_prepare, _light_strokes, _dark_strokes))
-            frame.words[area] = lines
-        if len(lines) != len(previous):
-            found, best = _find_matches(lines, wanted)
+    found = [match for line in frame.words[area] if (match := _find_phrase(line, wanted))]
+    best = max((match.score for match in found), default=0.0)
     if best < _INSIDE_LINE:
         found = [match for match in found if match.score == best][:1]
     matches: list[Match] = []
@@ -231,11 +218,6 @@ def _find_phrase(line: list[tuple[str, Rect]], wanted: list[str]) -> Match | Non
     return best
 
 
-def _find_matches(lines, wanted: list[str]) -> tuple[list[Match], float]:
-    found = [match for line in lines if (match := _find_phrase(line, wanted))]
-    return found, max((match.score for match in found), default=0.0)
-
-
 def _overlaps(first: Rect, second: Rect) -> bool:
     return (
         first[0] < second[0] + second[2]
@@ -245,37 +227,25 @@ def _overlaps(first: Rect, second: Rect) -> bool:
     )
 
 
-_OCR_CACHE: OrderedDict[tuple, dict] = OrderedDict()
+_OCR_CACHE: OrderedDict[tuple, list] = OrderedDict()
 _OCR_CACHE_SIZE = 8
-_OCR_FRAMES: WeakKeyDictionary = WeakKeyDictionary()  # frame -> areas whose words came from OCR
 
 
-def _scale_for(image: Image.Image) -> int:
-    """Upscale small text, keep large screens at their own size instead of enlarging them 4x."""
-    return 1 if image.height >= 400 else 2 if image.height > 150 else 3
-
-
-def _read_lines(image: Image.Image, passes=(_prepare, _light_strokes)) -> list[list[tuple[str, Rect]]]:
+def _read_lines(image: Image.Image) -> list[list[tuple[str, Rect]]]:
     """Every line of text in an image, as words and where they are.
 
-    The passes each read some text the others miss. Results are kept for the last few
-    images, so polling a screen that has not changed does not read it again.
+    Three passes at the same time, because each reads some text the others miss. Results
+    are kept for the last few images, so polling a screen that has not changed does not
+    read it again.
     """
     key = (image.size, hashlib.blake2b(image.tobytes(), digest_size=16).digest())
-    entry = _OCR_CACHE.get(key)
-    if entry is None:
-        entry = {"lines": [], "done": set()}
-        _OCR_CACHE[key] = entry
-        if len(_OCR_CACHE) > _OCR_CACHE_SIZE:
-            _OCR_CACHE.popitem(last=False)
-    else:
+    cached = _OCR_CACHE.get(key)
+    if cached is not None:
         _OCR_CACHE.move_to_end(key)
-    missing = tuple(prepare for prepare in passes if prepare not in entry["done"])
-    if not missing:
-        return entry["lines"]
+        return cached
 
     pytesseract = _tesseract()
-    scale = _scale_for(image)
+    scale = 2 if image.height > 150 else 3
 
     def read(prepare) -> dict:
         try:
@@ -284,15 +254,17 @@ def _read_lines(image: Image.Image, passes=(_prepare, _light_strokes)) -> list[l
         except pytesseract.TesseractNotFoundError as exc:
             raise OcrUnavailable(_NO_PROGRAM) from exc
 
-    lines = entry["lines"]
-    with ThreadPoolExecutor(len(missing)) as pool:
-        for prepare, data in zip(missing, pool.map(read, missing)):
+    lines = []
+    with ThreadPoolExecutor(3) as pool:
+        for data in pool.map(read, (_light_strokes, _dark_strokes, _prepare)):
             grouped: dict[tuple, list] = {}
             for index, word in enumerate(data["text"]):
                 if word.strip():
                     line_key = (data["block_num"][index], data["par_num"][index], data["line_num"][index])
-                    rect = tuple(int(data[side][index] / scale) for side in ("left", "top", "width", "height"))
+                    rect = tuple(data[side][index] // scale for side in ("left", "top", "width", "height"))
                     grouped.setdefault(line_key, []).append((word, rect))
             lines += grouped.values()
-            entry["done"].add(prepare)
+    _OCR_CACHE[key] = lines
+    if len(_OCR_CACHE) > _OCR_CACHE_SIZE:
+        _OCR_CACHE.popitem(last=False)
     return lines

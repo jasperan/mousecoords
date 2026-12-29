@@ -211,6 +211,16 @@ def test_text_in_a_region_is_read(tesseract):
     assert parse_number(read_text(button("Gold 1,250", (20, 20, 24), (240, 240, 240), (160, 36)))) == 1250
 
 
+def test_small_text_on_a_large_screen_is_found(tesseract):
+    image = Image.new("RGB", (640, 400), (240, 240, 240))
+    draw = ImageDraw.Draw(image)
+    font = ImageFont.load_default(11)
+    for index in range(10):
+        draw.text((20, 20 + index * 30), f"Button label {index} Save file", fill=(20, 20, 20), font=font)
+    [match] = find_text(Frame(image), "Button label 5")
+    assert match.score >= TEXT_CONFIDENCE
+
+
 def test_pixels_outside_the_screen_have_no_colour():
     frame = screen_with(size=(10, 10), background=(0, 0, 0))
     assert frame.pixel((9, 9)) == (0, 0, 0)
