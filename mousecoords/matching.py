@@ -57,8 +57,7 @@ def _match_flat(region, pattern) -> Place:
     height, width = pattern.shape[:2]
     blue, green, red = cv2.split(region)
     tables = [
-        ((np.arange(256, dtype=np.float32) - float(channel)) ** 2).astype(np.float32)
-        for channel in pattern[0, 0]
+        ((np.arange(256, dtype=np.float32) - float(channel)) ** 2).astype(np.float32) for channel in pattern[0, 0]
     ]
     squares = cv2.LUT(blue, tables[0]) + cv2.LUT(green, tables[1]) + cv2.LUT(red, tables[2])
     integral = cv2.integral(squares, sdepth=cv2.CV_32F)
